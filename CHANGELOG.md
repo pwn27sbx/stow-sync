@@ -51,8 +51,9 @@ All notable changes to Stow Sync. The format follows
   package updates bypass it**), because the user copy shadows the packaged file
   and freezes it. `pacman -Qo` names the owner when available (read-only, no
   `sudo`); a symlink to the packaged file is **Ignore** as **Link to the
-  packaged file; nothing to copy**, and a file that differs from the packaged
-  copy is a real customisation and keeps its normal verdict.
+  packaged file; nothing to copy**, a link to another identical file is **Link
+  to an identical file; nothing to copy**, and a file that differs from the
+  packaged copy is a real customisation and keeps its normal verdict.
 - **Telemetry and machine-identity files are never recommended for adoption.**
   Known telemetry stores (such as `~/.config/nextjs-nodejs`) and small JSON/TOML
   files containing only telemetry/machine-ID keys (e.g. `anonymousId`,

@@ -296,10 +296,12 @@ disk, with no network call:
   reaching it, so it is `ignore` ("Same as wayscriber-bin file; package updates
   bypass it"). A symlink to the packaged file is also `ignore`, but as "Link to
   the packaged file; nothing to copy": a link tracks the package instead of
-  freezing it. `pacman -Qo` names the owner when `pacman` is available — read
-  only, never `sudo` — and the verdict is still `ignore` when it is not. A file
-  that differs is a real customisation and keeps its normal `upload`/`review`
-  verdict. Files nested deeper than those two roots are not compared.
+  freezing it. A link to another file whose bytes are identical keeps the same
+  ignore with "Link to an identical file; nothing to copy". `pacman -Qo` names
+  the owner when `pacman` is available — read only, never `sudo` — and the
+  verdict is still `ignore` when it is not. A file that differs is a real
+  customisation and keeps its normal `upload`/`review` verdict. Files nested
+  deeper than those two roots are not compared.
 
 A folder that mixes uploadable text with ignored entries stays `review`
 (Suggested: Ignore) and names both sides ("config.toml; search_history.json is

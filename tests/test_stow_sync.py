@@ -1660,7 +1660,7 @@ class CandidateVerdictTests(unittest.TestCase):
         with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots):
             verdict, reason = self.verdict(".config/systemd/user/sub/foo.service")
         self.assertEqual(verdict, ss.VERDICT_UPLOAD)
-        self.assertNotIn("Same as", reason)
+        self.assertIn("no secret match", reason)
 
     def test_link_to_packaged_file_is_ignore_without_copy_claim(self) -> None:
         # A link tracks the package, so it must not claim that updates bypass
@@ -1678,6 +1678,26 @@ class CandidateVerdictTests(unittest.TestCase):
             verdict, reason = self.verdict(".config/systemd/user/foo.service")
         self.assertEqual(verdict, ss.VERDICT_IGNORE)
         self.assertEqual(reason, ss.PACKAGED_LINK_REASON)
+        owner.assert_not_called()
+
+    def test_link_to_identical_file_is_ignore_without_copy_claim(self) -> None:
+        # A link to another file with packaged-identical bytes keeps the
+        # baseline ignore, and its reason does not claim updates bypass it.
+        unit = "[Service]\nExecStart=/usr/bin/foo\n"
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "foo.service", unit)
+        other = self.home / "dotfiles" / "foo.service"
+        write(other, unit)
+        link = self.home / ".config" / "systemd/user" / "foo.service"
+        link.parent.mkdir(parents=True)
+        os.symlink(other, link)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots), patch.object(
+            ss, "_package_owner"
+        ) as owner:
+            verdict, reason = self.verdict(".config/systemd/user/foo.service")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, ss.IDENTICAL_LINK_REASON)
         owner.assert_not_called()
 
     def test_identical_desktop_entry_is_ignore_with_its_package(self) -> None:
@@ -1902,6 +1922,13 @@ class CandidateVerdictTests(unittest.TestCase):
         self.assertIn("history", reason.lower())
         self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
 
+    def test_folder_of_recent_and_state_json_is_history_ignore(self) -> None:
+        write(self.home / ".config" / "edge" / "recent.json", "[]\n")
+        write(self.home / ".config" / "edge" / "state-v2.json", "{}\n")
+        verdict, reason = self.verdict(".config/edge")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, ss.DIR_HISTORY_REASON)
+
     def test_history_recent_and_state_json_names_are_ignore(self) -> None:
         cases = (
             ("search_history.json", ss.HISTORY_REASON),
@@ -1926,11 +1953,19 @@ class CandidateVerdictTests(unittest.TestCase):
         )
         for name, expected in cases:
             with self.subTest(name=name):
-                self.assertEqual(
-                    ss._personal_state_reason(str(self.home / "app" / name)),
-                    expected,
-                )
-                self.assertIn(expected, ss._PERSONAL_STATE_REASONS)
+                reason, personal = ss._state_classification(str(self.home / "app" / name))
+                self.assertEqual(reason, expected)
+                self.assertTrue(personal)
+
+    def test_personal_history_names_are_explicit(self) -> None:
+        for name in (".bash_history", ".zsh_history", ".python_history"):
+            with self.subTest(name=name):
+                reason, personal = ss._state_classification(str(self.home / "app" / name))
+                self.assertEqual(reason, "Shell history; private to this machine")
+                self.assertTrue(personal)
+        reason, personal = ss._state_classification(str(self.home / "app" / ".wget-hsts"))
+        self.assertIn("Download state", reason)
+        self.assertFalse(personal)
 
     def test_state_folder_names_are_ignore(self) -> None:
         for index, folder in enumerate(("sessions", "logs")):
