@@ -281,10 +281,12 @@ disk, with no network call:
 
 - **App history and state.** A candidate whose name is personal app state —
   anything containing `history`, a `recent*` name, `state*.json`, or a folder
-  named `sessions`/`logs` — is `ignore` ("App history; not config", "App state;
-  not config", "Log folder; not config"). A folder holding only such files says
-  "App history/state; nothing to keep". The rule stays narrow on purpose:
-  only `state*.json` is state by name, so a `state.toml` that holds real
+  named `sessions`/`logs` — is `ignore` with its own plain reason: "App
+  history; not config" (`*history*`), "Recent-files list; not config"
+  (`recent*`), "App state; not config" (`state*.json`), "Session data; not
+  config" (`sessions`), "Log folder; not config" (`logs`). A folder holding only
+  such files says "App history/state; nothing to keep". The rule stays narrow on
+  purpose: only `state*.json` is state by name, so a `state.toml` that holds real
   settings is still an `upload` candidate, and a secret inside a history file is
   still `never`.
 - **Copies of packaged files.** A direct child of `~/.config/systemd/user` or
@@ -292,15 +294,18 @@ disk, with no network call:
   under `/usr/lib/systemd/user` or `/usr/share/applications`. When the bytes are
   identical, the user copy shadows the packaged one and package updates stop
   reaching it, so it is `ignore` ("Same as wayscriber-bin file; package updates
-  bypass it"). `pacman -Qo` names the owner when `pacman` is available — read
+  bypass it"). A symlink to the packaged file is also `ignore`, but as "Link to
+  the packaged file; nothing to copy": a link tracks the package instead of
+  freezing it. `pacman -Qo` names the owner when `pacman` is available — read
   only, never `sudo` — and the verdict is still `ignore` when it is not. A file
   that differs is a real customisation and keeps its normal `upload`/`review`
   verdict. Files nested deeper than those two roots are not compared.
 
-A folder that mixes a real config with history/state stays `review` (Suggested:
-Ignore) and names both sides ("config.toml; search_history.json is not config"),
-because adopting a directory copies **every** file in it: the state files cannot
-be left behind, so Stow Sync never recommends that adopt.
+A folder that mixes uploadable text with ignored entries stays `review`
+(Suggested: Ignore) and names both sides ("config.toml; search_history.json is
+not config", "config.toml; app.log is not config"), because adopting a directory
+copies **every** file in it: the ignored files cannot be left behind, so Stow
+Sync never recommends that adopt.
 
 ### What a candidate row tells you
 

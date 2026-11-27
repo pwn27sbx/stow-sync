@@ -2674,6 +2674,14 @@ _PERSONAL_STATE_DIR_NAMES = {
 HISTORY_REASON = "App history; not config"
 RECENT_REASON = "Recent-files list; not config"
 APP_STATE_REASON = "App state; not config"
+# Every reason that means the owner's own history/state, in one set: directory
+# accounting tests a reason against this table instead of re-deriving the name
+# rule, and the vocabulary stays reviewable in one place.
+_PERSONAL_STATE_REASONS = frozenset(
+    list(_PERSONAL_STATE_DIR_NAMES.values())
+    + [HISTORY_REASON, RECENT_REASON, APP_STATE_REASON]
+    + [reason for name, reason in _MACHINE_STATE_NAMES.items() if "history" in name]
+)
 # Strictly telemetry-only directories confirmed from upstream tool docs:
 # - nextjs-nodejs: Next.js CLI global anonymous telemetry store
 #   (~/.config/nextjs-nodejs/config.json; nextjs.org/telemetry,
@@ -2743,6 +2751,7 @@ _SYSTEM_COPY_ROOTS = (
 )
 _SYSTEM_COPY_CHUNK = 64 * 1024
 _PACKAGE_OWNER_TIMEOUT = 2
+PACKAGED_LINK_REASON = "Link to the packaged file; nothing to copy"
 
 
 # A reason is one line in the panel row: the backend caps it here. Measured on
@@ -3006,8 +3015,8 @@ def _system_copy_path(path: str) -> str:
 def _same_file_bytes(first: str, second: str) -> bool:
     """True when both paths are regular files with identical bytes.
 
-    Size first, then equal chunks: a big system file never costs a full read
-    before its first differing byte.
+    Size is the real early exit; equal-size files are then compared in 64 KiB
+    chunks and stop at the first differing chunk.
     """
     try:
         first_stat = os.stat(first)
@@ -3058,9 +3067,20 @@ def _package_owner(path: str) -> str:
 
 
 def _package_copy_reason(path: str) -> str:
-    """Reason when ``path`` is byte-identical to the packaged system file."""
+    """Reason when ``path`` is a link to or copy of the packaged system file.
+
+    A symlink to the packaged file already tracks it, so it is not described as
+    a copy that freezes updates; a byte-identical regular copy is.
+    """
     system_path = _system_copy_path(path)
-    if not system_path or not _same_file_bytes(path, system_path):
+    if not system_path:
+        return ""
+    if os.path.islink(path):
+        try:
+            return PACKAGED_LINK_REASON if os.path.samefile(path, system_path) else ""
+        except OSError:
+            return ""
+    if not _same_file_bytes(path, system_path):
         return ""
     package = _package_owner(system_path)
     if package:
@@ -3177,16 +3197,17 @@ def _group_upload_reason(names: list[str]) -> str:
     return _compose_reason("", shown + " (" + str(len(names)) + " text files)")
 
 
-def _mixed_dir_reason(config_names: list[str], state_names: list[str]) -> str:
-    """Reason for a folder holding config files plus state/history.
+def _mixed_dir_reason(text_names: list[str], state_names: list[str]) -> str:
+    """Reason for a folder holding uploadable text plus ignored entries.
 
-    Adopting a directory copies every file in it, so the state files cannot be
-    left out: the verdict stays a doubt and the reason says what would come
-    along and why it is not config.
+    ``state_names`` covers every ignore-class entry (history, caches, logs,
+    databases, generated launchers), not only personal history. Adopting the
+    directory copies all of them, so the reason names both sides and says the
+    ignored files are not config.
     """
-    shown = ", ".join(config_names[:2])
-    if len(config_names) > 2:
-        shown += " +" + str(len(config_names) - 2)
+    shown = ", ".join(text_names[:2])
+    if len(text_names) > 2:
+        shown += " +" + str(len(text_names) - 2)
     if len(state_names) == 1:
         tail = state_names[0] + " is not config"
     else:
@@ -3274,6 +3295,15 @@ def _directory_verdict(path: str) -> tuple[str, str]:
     state_names: list[str] = []
     state_dirs = 0
     read_bytes = 0
+
+    def _count_state(name: str, personal: bool) -> None:
+        """Count one ignored entry once, and mark it when it is personal state."""
+        nonlocal state_files, personal_files
+        state_files += 1
+        state_names.append(name)
+        if personal:
+            personal_files += 1
+
     for dirpath, dirnames, filenames in os.walk(path, onerror=_onerror):
         dirnames.sort()
         # Every entry counts toward the bound, directories and symlinks too, so
@@ -3288,8 +3318,9 @@ def _directory_verdict(path: str) -> tuple[str, str]:
         # A machine-state or telemetry directory name decides for everything
         # inside it; a secret still wins over the name.
         in_telemetry = root_is_telemetry or _telemetry_dir_reason(dirpath) != ""
-        in_state = _machine_state_reason(dirpath) != ""
-        in_personal = _personal_state_reason(dirpath) != ""
+        dir_state_reason = _machine_state_reason(dirpath)
+        in_state = dir_state_reason != ""
+        in_personal = dir_state_reason in _PERSONAL_STATE_REASONS
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
             if os.path.islink(full):
@@ -3304,20 +3335,14 @@ def _directory_verdict(path: str) -> tuple[str, str]:
             verdict, reason = _file_verdict(full)
             if verdict == VERDICT_NEVER:
                 return VERDICT_NEVER, reason
+            personal = in_personal or reason in _PERSONAL_STATE_REASONS
             if in_telemetry:
-                state_files += 1
+                _count_state(name, False)
                 telemetry_files += 1
-                state_names.append(name)
             elif in_state:
-                state_files += 1
-                state_names.append(name)
-                if in_personal or _personal_state_reason(full):
-                    personal_files += 1
+                _count_state(name, personal)
             elif verdict == VERDICT_IGNORE:
-                state_files += 1
-                state_names.append(name)
-                if _personal_state_reason(full):
-                    personal_files += 1
+                _count_state(name, personal)
                 if reason == TELEMETRY_REASON:
                     telemetry_files += 1
             elif verdict == VERDICT_REVIEW:

@@ -1635,6 +1635,51 @@ class CandidateVerdictTests(unittest.TestCase):
             verdict, _reason = self.verdict(".config/systemd/user/custom.service")
         self.assertEqual(verdict, ss.VERDICT_UPLOAD)
 
+    def test_same_size_different_bytes_keeps_upload(self) -> None:
+        # Same length, different content: the byte comparison (not the size
+        # check) must see the customisation and keep the file adoptable.
+        custom = "[Service]\nExecStart=/usr/bin/aaaa\n"
+        packaged = "[Service]\nExecStart=/usr/bin/bbbb\n"
+        self.assertEqual(len(custom), len(packaged))
+        write(self.home / ".config" / "systemd/user" / "same.service", custom)
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "same.service", packaged)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots):
+            verdict, _reason = self.verdict(".config/systemd/user/same.service")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_nested_unit_is_not_compared(self) -> None:
+        # Only a direct child of the root is the packaged unit; a nested copy
+        # keeps its normal verdict.
+        unit = "[Service]\nExecStart=/usr/bin/foo\n"
+        write(self.home / ".config" / "systemd/user" / "sub" / "foo.service", unit)
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "sub" / "foo.service", unit)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots):
+            verdict, reason = self.verdict(".config/systemd/user/sub/foo.service")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+        self.assertNotIn("Same as", reason)
+
+    def test_link_to_packaged_file_is_ignore_without_copy_claim(self) -> None:
+        # A link tracks the package, so it must not claim that updates bypass
+        # it; it is still nothing to copy.
+        unit = "[Service]\nExecStart=/usr/bin/foo\n"
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "foo.service", unit)
+        link = self.home / ".config" / "systemd/user" / "foo.service"
+        link.parent.mkdir(parents=True)
+        os.symlink(system_dir / "foo.service", link)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots), patch.object(
+            ss, "_package_owner"
+        ) as owner:
+            verdict, reason = self.verdict(".config/systemd/user/foo.service")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, ss.PACKAGED_LINK_REASON)
+        owner.assert_not_called()
+
     def test_identical_desktop_entry_is_ignore_with_its_package(self) -> None:
         entry = "[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\n"
         write(self.home / ".local" / "share" / "applications" / "foo.desktop", entry)
@@ -1671,6 +1716,39 @@ class CandidateVerdictTests(unittest.TestCase):
             "wayscriber-bin",
         )
         self.assertEqual(ss._parse_package_owner("error: No package owns /tmp/x\n"), "")
+
+    def test_package_owner_uses_a_bounded_pacman_call(self) -> None:
+        result = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout="/usr/lib/systemd/user/foo.service is owned by foo-bin 1.0-1\n",
+            stderr="",
+        )
+        path = "/usr/lib/systemd/user/foo.service"
+        with patch.object(ss.shutil, "which", return_value="/usr/bin/pacman"), patch.object(
+            ss.subprocess, "run", return_value=result
+        ) as run:
+            self.assertEqual(ss._package_owner(path), "foo-bin")
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["pacman", "-Qo", path])
+        self.assertEqual(kwargs["timeout"], ss._PACKAGE_OWNER_TIMEOUT)
+        self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+
+    def test_package_owner_degrades_without_pacman_or_on_failure(self) -> None:
+        with patch.object(ss.shutil, "which", return_value=None), patch.object(
+            ss.subprocess, "run"
+        ) as run:
+            self.assertEqual(ss._package_owner("/usr/lib/systemd/user/foo.service"), "")
+            run.assert_not_called()
+        failed = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="error")
+        with patch.object(ss.shutil, "which", return_value="/usr/bin/pacman"), patch.object(
+            ss.subprocess, "run", return_value=failed
+        ):
+            self.assertEqual(ss._package_owner("/usr/lib/systemd/user/foo.service"), "")
+        with patch.object(ss.shutil, "which", return_value="/usr/bin/pacman"), patch.object(
+            ss.subprocess, "run", side_effect=subprocess.TimeoutExpired("pacman", 2)
+        ):
+            self.assertEqual(ss._package_owner("/usr/lib/systemd/user/foo.service"), "")
 
 
     def test_directory_of_machine_state_is_ignore(self) -> None:
@@ -1825,19 +1903,34 @@ class CandidateVerdictTests(unittest.TestCase):
         self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
 
     def test_history_recent_and_state_json_names_are_ignore(self) -> None:
-        for name in (
-            "search_history.json",
-            "watch_history.json",
-            "recent.json",
-            "recent-files.json",
-            "state.json",
-            "state-v2.json",
-        ):
+        cases = (
+            ("search_history.json", ss.HISTORY_REASON),
+            ("watch_history.json", ss.HISTORY_REASON),
+            ("recent.json", ss.RECENT_REASON),
+            ("recent-files.json", ss.RECENT_REASON),
+            ("state.json", ss.APP_STATE_REASON),
+            ("state-v2.json", ss.APP_STATE_REASON),
+        )
+        for name, expected in cases:
             with self.subTest(name=name):
                 write(self.home / ".config" / "app" / name, "{}\n")
                 verdict, reason = self.verdict(".config/app/" + name)
                 self.assertEqual(verdict, ss.VERDICT_IGNORE, name)
+                self.assertEqual(reason, expected, name)
                 self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_personal_state_folder_reasons_are_documented_vocabulary(self) -> None:
+        cases = (
+            ("sessions", "Session data; not config"),
+            ("logs", "Log folder; not config"),
+        )
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(
+                    ss._personal_state_reason(str(self.home / "app" / name)),
+                    expected,
+                )
+                self.assertIn(expected, ss._PERSONAL_STATE_REASONS)
 
     def test_state_folder_names_are_ignore(self) -> None:
         for index, folder in enumerate(("sessions", "logs")):
