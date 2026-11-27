@@ -1599,6 +1599,80 @@ class CandidateVerdictTests(unittest.TestCase):
                 self.assertEqual(verdict, ss.VERDICT_UPLOAD, start)
 
 
+    # --- copies of packaged files ---------------------------------------
+
+    def test_identical_user_unit_is_ignore_with_its_package(self) -> None:
+        # Live case: ~/.config/systemd/user/wayscriber.service is byte
+        # identical to the unit wayscriber-bin installs in /usr/lib/systemd/user.
+        unit = (
+            "[Unit]\nDescription=Wayscriber\n\n"
+            "[Service]\nExecStart=/usr/bin/wayscriber --daemon\n"
+        )
+        write(self.home / ".config" / "systemd/user" / "wayscriber.service", unit)
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "wayscriber.service", unit)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots), patch.object(
+            ss, "_package_owner", return_value="wayscriber-bin"
+        ):
+            verdict, reason = self.verdict(".config/systemd/user/wayscriber.service")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("wayscriber-bin", reason)
+        self.assertIn("bypass", reason)
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_different_user_unit_keeps_upload(self) -> None:
+        # A real customisation only looks like the packaged unit; it stays a
+        # candidate the owner can adopt.
+        write(
+            self.home / ".config" / "systemd/user" / "custom.service",
+            "[Service]\nExecStart=/usr/bin/mine --with-my-flag\n",
+        )
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "custom.service", "[Service]\nExecStart=/usr/bin/original\n")
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots):
+            verdict, _reason = self.verdict(".config/systemd/user/custom.service")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_identical_desktop_entry_is_ignore_with_its_package(self) -> None:
+        entry = "[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\n"
+        write(self.home / ".local" / "share" / "applications" / "foo.desktop", entry)
+        system_dir = self.env.root / "system-applications"
+        write(system_dir / "foo.desktop", entry)
+        roots = ((os.path.join(".local", "share", "applications"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots), patch.object(
+            ss, "_package_owner", return_value="foo-bin"
+        ):
+            verdict, reason = self.verdict(".local/share/applications/foo.desktop")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("foo-bin", reason)
+
+    def test_identical_unit_without_a_package_is_still_ignore(self) -> None:
+        # pacman is optional: an unowned or unreadable owner still leaves the
+        # copy shadowing whatever package ships it.
+        unit = "[Service]\nExecStart=/usr/bin/foo\n"
+        write(self.home / ".config" / "systemd/user" / "foo.service", unit)
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "foo.service", unit)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots), patch.object(
+            ss, "_package_owner", return_value=""
+        ):
+            verdict, reason = self.verdict(".config/systemd/user/foo.service")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("packaged file", reason)
+
+    def test_package_owner_parses_pacman_output(self) -> None:
+        self.assertEqual(
+            ss._parse_package_owner(
+                "/usr/lib/systemd/user/wayscriber.service is owned by wayscriber-bin 0.9.32-1\n"
+            ),
+            "wayscriber-bin",
+        )
+        self.assertEqual(ss._parse_package_owner("error: No package owns /tmp/x\n"), "")
+
+
     def test_directory_of_machine_state_is_ignore(self) -> None:
         write(self.home / ".config" / "app" / "app.log", "line\n")
         write(self.home / ".config" / "app" / "app.sqlite", "x\n")
@@ -1694,7 +1768,10 @@ class CandidateVerdictTests(unittest.TestCase):
         )
         verdict, reason = self.verdict(".config/app")
         self.assertEqual(verdict, ss.VERDICT_REVIEW)
-        self.assertEqual(reason, ss.DIR_MIXED_REASON)
+        self.assertIn("settings.json", reason)
+        self.assertIn("telemetry.json", reason)
+        self.assertIn("not config", reason)
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
 
     def test_secret_inside_telemetry_folder_is_still_never(self) -> None:
         token = "ghp_" + "m3M3m3M3" * 5
@@ -1733,6 +1810,81 @@ class CandidateVerdictTests(unittest.TestCase):
                 write(self.home / rel, body)
                 verdict, _reason = self.verdict(rel)
                 self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    # --- app history and state ------------------------------------------
+
+    def test_history_folder_is_ignore(self) -> None:
+        # Live case: ~/.config/omayt holds only the searches and the videos the
+        # owner watched: personal app state, never config.
+        write(self.home / ".config" / "omayt" / "search_history.json", '["cubi calavera"]\n')
+        write(self.home / ".config" / "omayt" / "watch_history.json", "[]\n")
+        verdict, reason = self.verdict(".config/omayt")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, ss.DIR_HISTORY_REASON)
+        self.assertIn("history", reason.lower())
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_history_recent_and_state_json_names_are_ignore(self) -> None:
+        for name in (
+            "search_history.json",
+            "watch_history.json",
+            "recent.json",
+            "recent-files.json",
+            "state.json",
+            "state-v2.json",
+        ):
+            with self.subTest(name=name):
+                write(self.home / ".config" / "app" / name, "{}\n")
+                verdict, reason = self.verdict(".config/app/" + name)
+                self.assertEqual(verdict, ss.VERDICT_IGNORE, name)
+                self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_state_folder_names_are_ignore(self) -> None:
+        for index, folder in enumerate(("sessions", "logs")):
+            with self.subTest(folder=folder):
+                write(self.home / ".config" / ("app" + str(index)) / folder / "data.txt", "x\n")
+                verdict, reason = self.verdict(".config/app" + str(index))
+                self.assertEqual(verdict, ss.VERDICT_IGNORE, folder)
+                self.assertEqual(reason, ss.DIR_HISTORY_REASON, folder)
+
+    def test_state_toml_with_settings_stays_upload(self) -> None:
+        # Conservative rule: only state*.json is state by name. A state.toml
+        # that holds settings is still a config the owner may want.
+        write(self.home / ".config" / "app" / "state.toml", '[ui]\ntheme = "dark"\n')
+        verdict, _reason = self.verdict(".config/app/state.toml")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_mixed_folder_with_history_is_review_and_names_it(self) -> None:
+        # Adopting a directory copies every file in it, so a real config next
+        # to personal state stays a doubt and names what would come along.
+        write(self.home / ".config" / "mixed" / "config.toml", "[app]\nx = 1\n")
+        write(self.home / ".config" / "mixed" / "search_history.json", "[]\n")
+        verdict, reason = self.verdict(".config/mixed")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertIn("config.toml", reason)
+        self.assertIn("search_history.json", reason)
+        self.assertIn("not config", reason)
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_secret_in_history_is_still_never(self) -> None:
+        token = "ghp_" + "h1H2h3H4" * 5
+        write(
+            self.home / ".config" / "omayt" / "search_history.json",
+            '["' + token + '"]\n',
+        )
+        verdict, _reason = self.verdict(".config/omayt")
+        self.assertEqual(verdict, ss.VERDICT_NEVER)
+
+    def test_private_ofscraper_like_auth_stays_review(self) -> None:
+        # Live case: ~/.config/ofscraper/main_profile/auth.json is mode 600.
+        # The folder must keep asking, never recommend adopting the token.
+        auth = self.home / ".config" / "ofscraper" / "main_profile" / "auth.json"
+        write(auth, '{"user": "owner"}\n')
+        os.chmod(auth, 0o600)
+        write(self.home / ".config" / "ofscraper" / "config.json", '{"user": "owner"}\n')
+        verdict, reason = self.verdict(".config/ofscraper")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertIn("auth.json: private file (mode 600)", reason)
 
     def test_empty_directory_is_ignore(self) -> None:
         # Nothing to adopt, so it must not ask the owner anything.

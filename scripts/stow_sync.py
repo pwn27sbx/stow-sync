@@ -2661,6 +2661,19 @@ _MACHINE_LOCK_NAMES = frozenset({
     "poetry.lock", "uv.lock", "Pipfile.lock", "composer.lock", "Gemfile.lock",
     "flake.lock",
 })
+# Personal app state by name: histories, recent-file lists, runtime state and
+# the folders apps fill with sessions or logs. The rules stay narrow on
+# purpose: only ``state*.json`` is state by name, so a ``state.toml`` that
+# holds real settings is still a config the owner may want (documented in the
+# README), and a plain name that merely contains a state word is not hidden by
+# a broad guess.
+_PERSONAL_STATE_DIR_NAMES = {
+    "logs": "Log folder; not config",
+    "sessions": "Session data; not config",
+}
+HISTORY_REASON = "App history; not config"
+RECENT_REASON = "Recent-files list; not config"
+APP_STATE_REASON = "App state; not config"
 # Strictly telemetry-only directories confirmed from upstream tool docs:
 # - nextjs-nodejs: Next.js CLI global anonymous telemetry store
 #   (~/.config/nextjs-nodejs/config.json; nextjs.org/telemetry,
@@ -2702,7 +2715,7 @@ NEVER_CREDENTIAL_REASON = "Known credential store; never stow it"
 TELEMETRY_REASON = "Telemetry ID; private to this machine"
 TOOL_PATH_REASON = "Refers to a path installed on this machine only"
 DIR_STATE_REASON = "Only machine state inside; nothing to keep"
-DIR_MIXED_REASON = "Mixed contents; check it by hand"
+DIR_HISTORY_REASON = "App history/state; nothing to keep"
 DIR_EMPTY_REASON = "Empty folder; nothing to keep"
 DIR_EMPTY_FOLDERS_REASON = "Only empty folders inside; nothing to keep"
 DIR_LARGE_REASON = "Too much content to inspect; check it by hand"
@@ -2719,6 +2732,17 @@ PROJECT_TRIGGER_REASON = "Triggers a ~/Projects unit; check before stowing"
 _PRIVATE_NOTE = "; check before stowing"
 _SECRET_NOTE = "; never stow it"
 _PROJECT_EXEC = re.compile(r"(?m)^ExecStart=.*/Projects/")
+
+# A user copy of a file a package already installs shadows that packaged file:
+# it freezes the version, so package updates stop reaching the machine. Only
+# direct children of these known system locations are compared, byte for byte,
+# and ``pacman`` names the owner when it is available (read-only, no sudo).
+_SYSTEM_COPY_ROOTS = (
+    (os.path.join(".config", "systemd", "user"), "/usr/lib/systemd/user"),
+    (os.path.join(".local", "share", "applications"), "/usr/share/applications"),
+)
+_SYSTEM_COPY_CHUNK = 64 * 1024
+_PACKAGE_OWNER_TIMEOUT = 2
 
 
 # A reason is one line in the panel row: the backend caps it here. Measured on
@@ -2793,6 +2817,25 @@ def _machine_state_reason(path: str) -> str:
     # Any name that mentions a cache is a cache: its app regenerates it.
     if "cache" in lower:
         return "Cache; its app regenerates it"
+    return _personal_state_reason(path)
+
+
+def _personal_state_reason(path: str) -> str:
+    """Reason when ``path``'s name is personal app history/state, else ``""``.
+
+    Kept separate from :func:`_machine_state_reason` so a directory can tell
+    "all of it is the owner's history/state" apart from other machine state.
+    """
+    name = os.path.basename(os.path.normpath(path)).lower()
+    folder = _PERSONAL_STATE_DIR_NAMES.get(name, "")
+    if folder:
+        return folder
+    if "history" in name:
+        return HISTORY_REASON
+    if name.startswith("recent"):
+        return RECENT_REASON
+    if name.startswith("state") and name.endswith(".json"):
+        return APP_STATE_REASON
     return ""
 
 
@@ -2938,6 +2981,93 @@ def _project_unit_reason(path: str, text: str) -> str:
     return ""
 
 
+def _system_copy_path(path: str) -> str:
+    """System path whose packaged file a user copy under HOME mirrors, else ``""``.
+
+    Only a direct child of a known root counts: a file nested deeper is not the
+    packaged unit itself, so it keeps its normal verdict.
+    """
+    home = os.path.normpath(_home_dir())
+    norm = os.path.normpath(path)
+    if not _under(norm, home):
+        return ""
+    rel = os.path.relpath(norm, home)
+    for home_rel, system_dir in _SYSTEM_COPY_ROOTS:
+        prefix = home_rel + os.sep
+        if not rel.startswith(prefix):
+            continue
+        name = rel[len(prefix):]
+        if not name or os.sep in name:
+            return ""
+        return os.path.join(system_dir, name)
+    return ""
+
+
+def _same_file_bytes(first: str, second: str) -> bool:
+    """True when both paths are regular files with identical bytes.
+
+    Size first, then equal chunks: a big system file never costs a full read
+    before its first differing byte.
+    """
+    try:
+        first_stat = os.stat(first)
+        second_stat = os.stat(second)
+    except OSError:
+        return False
+    if not stat.S_ISREG(first_stat.st_mode) or not stat.S_ISREG(second_stat.st_mode):
+        return False
+    if first_stat.st_size != second_stat.st_size:
+        return False
+    try:
+        with open(first, "rb") as left, open(second, "rb") as right:
+            while True:
+                chunk = left.read(_SYSTEM_COPY_CHUNK)
+                if chunk != right.read(_SYSTEM_COPY_CHUNK):
+                    return False
+                if not chunk:
+                    return True
+    except OSError:
+        return False
+
+
+def _parse_package_owner(text: str) -> str:
+    """Package name from ``pacman -Qo`` output, else ``""``."""
+    match = re.search(r" is owned by (\S+) ", text)
+    return match.group(1) if match else ""
+
+
+def _package_owner(path: str) -> str:
+    """Package that owns ``path`` when ``pacman`` can say; never sudo."""
+    if not shutil.which("pacman"):
+        return ""
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(
+            ["pacman", "-Qo", path],
+            capture_output=True,
+            text=True,
+            timeout=_PACKAGE_OWNER_TIMEOUT,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return _parse_package_owner(result.stdout)
+
+
+def _package_copy_reason(path: str) -> str:
+    """Reason when ``path`` is byte-identical to the packaged system file."""
+    system_path = _system_copy_path(path)
+    if not system_path or not _same_file_bytes(path, system_path):
+        return ""
+    package = _package_owner(system_path)
+    if package:
+        return _cap_line("Same as " + package + " file; package updates bypass it")
+    return "Same as a packaged file; package updates bypass it"
+
+
 def _tool_env_tool(text: str) -> str:
     """Tool name when ``text`` holds a path into a tool-managed environment."""
     for fragment, tool in _TOOL_ENV_FRAGMENTS:
@@ -3047,13 +3177,31 @@ def _group_upload_reason(names: list[str]) -> str:
     return _compose_reason("", shown + " (" + str(len(names)) + " text files)")
 
 
+def _mixed_dir_reason(config_names: list[str], state_names: list[str]) -> str:
+    """Reason for a folder holding config files plus state/history.
+
+    Adopting a directory copies every file in it, so the state files cannot be
+    left out: the verdict stays a doubt and the reason says what would come
+    along and why it is not config.
+    """
+    shown = ", ".join(config_names[:2])
+    if len(config_names) > 2:
+        shown += " +" + str(len(config_names) - 2)
+    if len(state_names) == 1:
+        tail = state_names[0] + " is not config"
+    else:
+        tail = str(len(state_names)) + " state files are not config"
+    return _cap_line(shown + "; " + tail)
+
+
 def _file_verdict(path: str) -> tuple[str, str]:
     """Verdict for one regular file: a plain file candidate or a walk entry.
 
     Order, first match wins: a secret in the readable bytes is ``never`` — even
     when the file is binary or oversized, only the head beyond the read bound is
-    unseen; a tool-generated launcher (a tool-env shebang or a shim marker) or a
-    machine-state name is ``ignore``;
+    unseen; a tool-generated launcher (a tool-env shebang or a shim marker), a
+    machine-state name, or a byte-identical copy of a packaged system file is
+    ``ignore``;
     readable text nobody but the owner can read, or a unit bound to a project,
     is ``review``; readable text with no machine-specific path is ``upload``;
     anything binary, oversized or referring to this machine's tool installs is
@@ -3081,6 +3229,9 @@ def _file_verdict(path: str) -> tuple[str, str]:
             return VERDICT_IGNORE, telemetry_reason
         if _tool_env_tool(text):
             return VERDICT_IGNORE, TOOL_PATH_REASON
+        copy_reason = _package_copy_reason(path)
+        if copy_reason:
+            return VERDICT_IGNORE, copy_reason
         private = _owner_only_mode(path)
         if private:
             return VERDICT_REVIEW, _private_file_reason(path, private)
@@ -3100,10 +3251,11 @@ def _directory_verdict(path: str) -> tuple[str, str]:
     """Verdict for a directory candidate, from a bounded walk of its files.
 
     A secret anywhere is ``never``. Every file machine state (logs, caches,
-    generated launchers) is ``ignore``. All readable text is ``upload``.
-    Anything else — a mix, a binary, an entry the walk cannot open, or a tree
-    past a bound — is ``review`` so the owner decides (a borderline case is
-    never silently hidden).
+    histories, generated launchers) is ``ignore``, and a folder that held only
+    personal app history/state says so instead of the generic machine-state
+    line. All readable text is ``upload``. Anything else — a mix, a binary, an
+    entry the walk cannot open, or a tree past a bound — is ``review`` so the
+    owner decides (a borderline case is never silently hidden).
     """
     unreadable = False
 
@@ -3115,9 +3267,11 @@ def _directory_verdict(path: str) -> tuple[str, str]:
     entries = 0
     state_files = 0
     telemetry_files = 0
+    personal_files = 0
     text_names: list[str] = []
     text_reasons: list[str] = []
     dir_names: list[str] = []
+    state_names: list[str] = []
     state_dirs = 0
     read_bytes = 0
     for dirpath, dirnames, filenames in os.walk(path, onerror=_onerror):
@@ -3135,6 +3289,7 @@ def _directory_verdict(path: str) -> tuple[str, str]:
         # inside it; a secret still wins over the name.
         in_telemetry = root_is_telemetry or _telemetry_dir_reason(dirpath) != ""
         in_state = _machine_state_reason(dirpath) != ""
+        in_personal = _personal_state_reason(dirpath) != ""
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
             if os.path.islink(full):
@@ -3152,10 +3307,17 @@ def _directory_verdict(path: str) -> tuple[str, str]:
             if in_telemetry:
                 state_files += 1
                 telemetry_files += 1
+                state_names.append(name)
             elif in_state:
                 state_files += 1
+                state_names.append(name)
+                if in_personal or _personal_state_reason(full):
+                    personal_files += 1
             elif verdict == VERDICT_IGNORE:
                 state_files += 1
+                state_names.append(name)
+                if _personal_state_reason(full):
+                    personal_files += 1
                 if reason == TELEMETRY_REASON:
                     telemetry_files += 1
             elif verdict == VERDICT_REVIEW:
@@ -3183,9 +3345,11 @@ def _directory_verdict(path: str) -> tuple[str, str]:
     if not text_reasons:
         if telemetry_files == state_files:
             return VERDICT_IGNORE, TELEMETRY_REASON
+        if personal_files == state_files:
+            return VERDICT_IGNORE, DIR_HISTORY_REASON
         return VERDICT_IGNORE, DIR_STATE_REASON
     if state_files > 0:
-        return VERDICT_REVIEW, DIR_MIXED_REASON
+        return VERDICT_REVIEW, _mixed_dir_reason(text_names, state_names)
     # The reason comes from what is inside: one file keeps its own specific
     # reason, several are named so the owner sees what would be adopted.
     if len(text_reasons) == 1:
@@ -3198,8 +3362,9 @@ def candidate_verdict(path: str) -> tuple[str, str]:
 
     ``path`` must already be expanded (``~`` resolved), which is what
     :func:`annotate_verdicts` does for the candidate list. A credential store or
-    a secret inside the content is ``never``; tool-generated files and machine
-    state are ``ignore``; a file only its owner can read, or a unit bound to a
+    a secret inside the content is ``never``; tool-generated files, machine
+    state, app history and byte-identical copies of packaged system files are
+    ``ignore``; a file only its owner can read, or a unit bound to a
     project, is ``review``; a small text config with no machine-specific path is
     ``upload``; everything else is ``review`` (the owner decides).
     """

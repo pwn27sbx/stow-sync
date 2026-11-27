@@ -34,6 +34,23 @@ All notable changes to Stow Sync. The format follows
 
 ### Fixed
 
+- **App history and state are never recommended for adoption.** A candidate
+  named `*history*`, `recent*`, `state*.json`, or a folder `sessions`/`logs` is
+  now **Ignore** with a plain reason (**App history; not config**, **App state;
+  not config**, **Log folder; not config**), and a folder holding only such
+  files says **App history/state; nothing to keep**. The rule stays narrow:
+  `state.toml` that holds settings is still adoptable, a secret inside a history
+  file is still **Never**, and a folder mixing a real config with state stays
+  **Review**, naming both sides because adopting the directory would copy every
+  file in it.
+- **User copies of packaged files are never recommended for adoption.** A direct
+  child of `~/.config/systemd/user` or `~/.local/share/applications` that is
+  byte-identical to the same name under `/usr/lib/systemd/user` or
+  `/usr/share/applications` is now **Ignore** (**Same as `<package>` file;
+  package updates bypass it**), because the user copy shadows the packaged file
+  and freezes it. `pacman -Qo` names the owner when available (read-only, no
+  `sudo`); a file that differs from the packaged copy is a real customisation
+  and keeps its normal verdict.
 - **Telemetry and machine-identity files are never recommended for adoption.**
   Known telemetry stores (such as `~/.config/nextjs-nodejs`) and small JSON/TOML
   files containing only telemetry/machine-ID keys (e.g. `anonymousId`,
