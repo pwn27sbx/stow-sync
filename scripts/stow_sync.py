@@ -2649,23 +2649,13 @@ _MACHINE_STATE_SUFFIXES = (
     (".core", "Crash dump; not a config"),
 )
 _MACHINE_STATE_NAMES = {
-    ".bash_history": "Shell history; private to this machine",
-    ".zsh_history": "Shell history; private to this machine",
-    ".python_history": "Shell history; private to this machine",
-    ".node_repl_history": "Shell history; private to this machine",
-    ".lesshst": "Shell history; private to this machine",
-    ".wget-hsts": "Download state; private to this machine",
+    ".bash_history": ("Shell history; private to this machine", True),
+    ".zsh_history": ("Shell history; private to this machine", True),
+    ".python_history": ("Shell history; private to this machine", True),
+    ".node_repl_history": ("Shell history; private to this machine", True),
+    ".lesshst": ("Shell history; private to this machine", True),
+    ".wget-hsts": ("Download state; private to this machine", False),
 }
-# The owner's own shell history: these entries count as personal state, unlike
-# download or runtime state. An explicit set keeps the rule reviewable and means
-# renaming a reason never changes the classification.
-_MACHINE_HISTORY_NAMES = frozenset({
-    ".bash_history",
-    ".zsh_history",
-    ".python_history",
-    ".node_repl_history",
-    ".lesshst",
-})
 _MACHINE_LOCK_NAMES = frozenset({
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "Cargo.lock",
     "poetry.lock", "uv.lock", "Pipfile.lock", "composer.lock", "Gemfile.lock",
@@ -2821,7 +2811,7 @@ def _state_classification(path: str) -> tuple[str, bool]:
     name = os.path.basename(os.path.normpath(path))
     lower = name.lower()
     if lower in _MACHINE_STATE_NAMES:
-        return _MACHINE_STATE_NAMES[lower], lower in _MACHINE_HISTORY_NAMES
+        return _MACHINE_STATE_NAMES[lower]
     if lower in _MACHINE_LOCK_NAMES:
         return "Lock file; its tool regenerates it", False
     if lower.startswith("core.") and lower[5:].isdigit():
@@ -3081,8 +3071,8 @@ def _package_owner(path: str) -> str:
     return _parse_package_owner(result.stdout)
 
 
-def _package_copy_reason(path: str) -> str:
-    """Reason when ``path`` is a link to or copy of the packaged system file.
+def _packaged_file_reason(path: str) -> str:
+    """Reason when ``path`` links to or copies the packaged system file.
 
     A symlink to the packaged file already tracks it, so it is not described as
     a copy that freezes updates. A link to another file keeps the baseline
@@ -3234,8 +3224,8 @@ def _mixed_dir_reason(text_names: list[str], ignored_names: list[str]) -> str:
     return _cap_line(shown + "; " + tail)
 
 
-def _file_verdict(path: str) -> tuple[str, str, bool]:
-    """Verdict for one regular file: ``(verdict, reason, personal)``.
+def _file_verdict(path: str) -> tuple[str, str]:
+    """Verdict for one regular file: a plain file candidate or a walk entry.
 
     Order, first match wins: a secret in the readable bytes is ``never`` — even
     when the file is binary or oversized, only the head beyond the read bound is
@@ -3247,45 +3237,44 @@ def _file_verdict(path: str) -> tuple[str, str, bool]:
     anything binary, oversized or referring to this machine's tool installs is
     ``review``. A machine-state name still decides when the content is not
     readable text: a real SQLite file is binary, and its name already says
-    machine state. ``personal`` marks the owner's own history/state, which only
-    directory accounting uses.
+    machine state.
     """
     text, state = _candidate_text(path, VERDICT_FILE_MAX_BYTES)
     rule = _secret_rule(text)
     if rule:
-        return VERDICT_NEVER, _secret_reason(rule, path), False
+        return VERDICT_NEVER, _secret_reason(rule, path)
     if state == _TEXT_OK:
         shim_tool = _shim_marker_tool(text)
         if shim_tool:
-            return VERDICT_IGNORE, _shim_reason(shim_tool), False
+            return VERDICT_IGNORE, _shim_reason(shim_tool)
         if text.startswith("#!"):
             tool = _tool_env_tool(text.split("\n", 1)[0])
             if tool:
-                return VERDICT_IGNORE, _launcher_reason(tool), False
-        state_reason, personal = _state_classification(path)
+                return VERDICT_IGNORE, _launcher_reason(tool)
+        state_reason, _personal = _state_classification(path)
         if state_reason:
-            return VERDICT_IGNORE, state_reason, personal
+            return VERDICT_IGNORE, state_reason
         telemetry_reason = _telemetry_content_reason(path, text)
         if telemetry_reason:
-            return VERDICT_IGNORE, telemetry_reason, False
+            return VERDICT_IGNORE, telemetry_reason
         if _tool_env_tool(text):
-            return VERDICT_IGNORE, TOOL_PATH_REASON, False
-        copy_reason = _package_copy_reason(path)
+            return VERDICT_IGNORE, TOOL_PATH_REASON
+        copy_reason = _packaged_file_reason(path)
         if copy_reason:
-            return VERDICT_IGNORE, copy_reason, False
+            return VERDICT_IGNORE, copy_reason
         private = _owner_only_mode(path)
         if private:
-            return VERDICT_REVIEW, _private_file_reason(path, private), False
+            return VERDICT_REVIEW, _private_file_reason(path, private)
         unit_reason = _project_unit_reason(path, text)
         if unit_reason:
-            return VERDICT_REVIEW, unit_reason, False
-        return VERDICT_UPLOAD, _upload_reason(path, text), False
-    state_reason, personal = _state_classification(path)
+            return VERDICT_REVIEW, unit_reason
+        return VERDICT_UPLOAD, _upload_reason(path, text)
+    state_reason, _personal = _state_classification(path)
     if state_reason:
-        return VERDICT_IGNORE, state_reason, personal
+        return VERDICT_IGNORE, state_reason
     if state == _TEXT_LARGE:
-        return VERDICT_REVIEW, LARGE_REASON, False
-    return VERDICT_REVIEW, BINARY_REASON, False
+        return VERDICT_REVIEW, LARGE_REASON
+    return VERDICT_REVIEW, BINARY_REASON
 
 
 def _directory_verdict(path: str) -> tuple[str, str]:
@@ -3351,10 +3340,12 @@ def _directory_verdict(path: str) -> tuple[str, str]:
             if read_bytes + min(size, VERDICT_FILE_MAX_BYTES) > VERDICT_DIR_MAX_BYTES:
                 return VERDICT_REVIEW, DIR_LARGE_REASON
             read_bytes += min(size, VERDICT_FILE_MAX_BYTES)
-            verdict, reason, file_personal = _file_verdict(full)
+            verdict, reason = _file_verdict(full)
             if verdict == VERDICT_NEVER:
                 return VERDICT_NEVER, reason
-            personal = in_personal or file_personal
+            personal = in_personal or (
+                verdict == VERDICT_IGNORE and _state_classification(full)[1]
+            )
             if in_telemetry:
                 _count_state(name, False)
                 telemetry_files += 1
@@ -3416,8 +3407,7 @@ def candidate_verdict(path: str) -> tuple[str, str]:
         return VERDICT_NEVER, NEVER_CREDENTIAL_REASON
     if os.path.isdir(path):
         return _directory_verdict(path)
-    verdict, reason, _personal = _file_verdict(path)
-    return verdict, reason
+    return _file_verdict(path)
 
 
 def annotate_verdicts(

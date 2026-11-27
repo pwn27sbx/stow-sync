@@ -1660,7 +1660,9 @@ class CandidateVerdictTests(unittest.TestCase):
         with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots):
             verdict, reason = self.verdict(".config/systemd/user/sub/foo.service")
         self.assertEqual(verdict, ss.VERDICT_UPLOAD)
-        self.assertIn("no secret match", reason)
+        self.assertIn("foo.service", reason)
+        self.assertNotIn("Same as", reason)
+        self.assertNotIn("packaged", reason)
 
     def test_link_to_packaged_file_is_ignore_without_copy_claim(self) -> None:
         # A link tracks the package, so it must not claim that updates bypass
@@ -1698,6 +1700,28 @@ class CandidateVerdictTests(unittest.TestCase):
             verdict, reason = self.verdict(".config/systemd/user/foo.service")
         self.assertEqual(verdict, ss.VERDICT_IGNORE)
         self.assertEqual(reason, ss.IDENTICAL_LINK_REASON)
+        owner.assert_not_called()
+
+    def test_link_to_different_file_keeps_normal_verdict(self) -> None:
+        # The other direction: a link to a real customisation is not a packaged
+        # copy, so it must keep its normal adoptable verdict.
+        packaged = "[Service]\nExecStart=/usr/bin/foo\n"
+        custom = "[Service]\nExecStart=/usr/bin/bar\n"
+        system_dir = self.env.root / "system-units"
+        write(system_dir / "foo.service", packaged)
+        other = self.home / "custom" / "foo.service"
+        write(other, custom)
+        link = self.home / ".config" / "systemd/user" / "foo.service"
+        link.parent.mkdir(parents=True)
+        os.symlink(other, link)
+        roots = ((os.path.join(".config", "systemd", "user"), str(system_dir)),)
+        with patch.object(ss, "_SYSTEM_COPY_ROOTS", roots), patch.object(
+            ss, "_package_owner"
+        ) as owner:
+            verdict, reason = self.verdict(".config/systemd/user/foo.service")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+        self.assertIn("foo.service", reason)
+        self.assertNotIn("Same as", reason)
         owner.assert_not_called()
 
     def test_identical_desktop_entry_is_ignore_with_its_package(self) -> None:
@@ -1958,7 +1982,13 @@ class CandidateVerdictTests(unittest.TestCase):
                 self.assertTrue(personal)
 
     def test_personal_history_names_are_explicit(self) -> None:
-        for name in (".bash_history", ".zsh_history", ".python_history"):
+        for name in (
+            ".bash_history",
+            ".zsh_history",
+            ".python_history",
+            ".node_repl_history",
+            ".lesshst",
+        ):
             with self.subTest(name=name):
                 reason, personal = ss._state_classification(str(self.home / "app" / name))
                 self.assertEqual(reason, "Shell history; private to this machine")
@@ -1966,6 +1996,27 @@ class CandidateVerdictTests(unittest.TestCase):
         reason, personal = ss._state_classification(str(self.home / "app" / ".wget-hsts"))
         self.assertIn("Download state", reason)
         self.assertFalse(personal)
+
+    def test_folder_of_every_history_name_is_history_ignore(self) -> None:
+        for index, name in enumerate((
+            ".bash_history",
+            ".zsh_history",
+            ".python_history",
+            ".node_repl_history",
+            ".lesshst",
+        )):
+            with self.subTest(name=name):
+                rel = ".config/hist" + str(index)
+                write(self.home / rel / name, "x\n")
+                verdict, reason = self.verdict(rel)
+                self.assertEqual(verdict, ss.VERDICT_IGNORE)
+                self.assertEqual(reason, ss.DIR_HISTORY_REASON)
+
+    def test_folder_of_download_state_is_not_history(self) -> None:
+        write(self.home / ".config" / "downloads" / ".wget-hsts", "example.com\n")
+        verdict, reason = self.verdict(".config/downloads")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, ss.DIR_STATE_REASON)
 
     def test_state_folder_names_are_ignore(self) -> None:
         for index, folder in enumerate(("sessions", "logs")):

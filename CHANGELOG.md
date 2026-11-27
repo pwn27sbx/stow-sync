@@ -39,11 +39,13 @@ All notable changes to Stow Sync. The format follows
   now **Ignore** with a plain reason (**App history; not config**, **Recent-files
   list; not config**, **App state; not config**, **Session data; not config**,
   **Log folder; not config**), and a folder holding only such files says **App
-  history/state; nothing to keep**. The rule stays narrow: `state.toml` that
-  holds settings is still adoptable, a secret inside a history file is still
-  **Never**, and a folder mixing uploadable text with ignored entries stays
-  **Review**, naming both sides because adopting the directory would copy every
-  file in it.
+  history/state; nothing to keep**. Known shell history files (`.bash_history`,
+  `.zsh_history`, `.python_history`, `.node_repl_history`, `.lesshst`) count as
+  personal history even when the name does not contain `history`. The rule stays
+  narrow: `state.toml` that holds settings is still adoptable, a secret inside a
+  history file is still **Never**, and a folder mixing uploadable text with
+  ignored entries stays **Review**, naming both sides because adopting the
+  directory would copy every file in it.
 - **User copies of packaged files are never recommended for adoption.** A direct
   child of `~/.config/systemd/user` or `~/.local/share/applications` that is
   byte-identical to the same name under `/usr/lib/systemd/user` or

@@ -284,11 +284,14 @@ disk, with no network call:
   named `sessions`/`logs` — is `ignore` with its own plain reason: "App
   history; not config" (`*history*`), "Recent-files list; not config"
   (`recent*`), "App state; not config" (`state*.json`), "Session data; not
-  config" (`sessions`), "Log folder; not config" (`logs`). A folder holding only
-  such files says "App history/state; nothing to keep". The rule stays narrow on
-  purpose: only `state*.json` is state by name, so a `state.toml` that holds real
-  settings is still an `upload` candidate, and a secret inside a history file is
-  still `never`.
+  config" (`sessions`), "Log folder; not config" (`logs`). The known shell
+  history files (`.bash_history`, `.zsh_history`, `.python_history`,
+  `.node_repl_history`, `.lesshst`) count as personal history even when their
+  name does not contain `history`. A folder holding only such files says "App
+  history/state; nothing to keep". The rule stays narrow on purpose: only
+  `state*.json` is state by name, so a `state.toml` that holds real settings is
+  still an `upload` candidate, and a secret inside a history file is still
+  `never`.
 - **Copies of packaged files.** A direct child of `~/.config/systemd/user` or
   `~/.local/share/applications` is compared byte for byte with the same name
   under `/usr/lib/systemd/user` or `/usr/share/applications`. When the bytes are
