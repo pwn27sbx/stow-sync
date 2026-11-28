@@ -1219,6 +1219,7 @@ class CandidateVerdictTests(unittest.TestCase):
         self.assertEqual(verdict, ss.VERDICT_IGNORE)
         self.assertIn("uv", reason)
         self.assertIn("reinstalling", reason.lower())
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
 
     def test_tool_managed_shebangs_are_ignore(self) -> None:
         shebangs = {
@@ -1375,6 +1376,201 @@ class CandidateVerdictTests(unittest.TestCase):
         verdict, reason = self.verdict(".config/app/conf")
         self.assertEqual(verdict, ss.VERDICT_IGNORE)
         self.assertIn("machine", reason.lower())
+
+    # --- ignore: launchers written by a tool's own installer -----------
+
+    def _write_launcher(
+        self,
+        name: str,
+        body: str,
+        parent: str = ".local/bin",
+        mode: int = 0o755,
+    ):
+        """Write one launcher fixture and return its path."""
+        path = self.home.joinpath(*parent.split("/")) / name
+        write(path, body)
+        os.chmod(path, mode)
+        return path
+
+    def _installer_launcher(
+        self, name: str, store: str, extra: str = "", parent: str = ".local/bin"
+    ) -> None:
+        """Write ``<parent>/<name>`` in the shape Peel's installer writes."""
+        self._write_launcher(
+            name,
+            "#!/usr/bin/env bash\n"
+            "# " + name.capitalize() + " launcher\n"
+            "root=" + str(self.home / ".local" / "share" / store) + "\n"
+            'cd "$root/versions/$(cat "$root/current")" || exit 1\n'
+            + extra
+            + 'exec "$root/run" "$@"\n',
+            parent,
+        )
+
+    def test_installer_launcher_verdict_is_ignore(self) -> None:
+        # Peel's installer writes this launcher and rewrites it on every update.
+        self._installer_launcher("peel", "peel")
+        verdict, reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("Peel", reason)
+        self.assertIn("reinstalling", reason.lower())
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_version_pointer_alone_is_ignore(self) -> None:
+        # No header marker: the store plus `versions/` and `/current` decide, and
+        # the reason names the launcher's own basename.
+        self._write_launcher(
+            "spindle",
+            "#!/usr/bin/env bash\n"
+            "root=$HOME/.local/share/spindle\n"
+            'exec "$root/versions/$(cat "$root/current")/run" "$@"\n',
+        )
+        verdict, reason = self.verdict(".local/bin/spindle")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("spindle", reason)
+
+    def test_store_spellings_are_all_recognised(self) -> None:
+        # Absolute home, `~/`, `$HOME/` and `${HOME}/` are the same store.
+        for index, spelling in enumerate(("<home>", "~", "$HOME", "${HOME}")):
+            name = "spool" + str(index)
+            root = spelling.replace("<home>", str(self.home))
+            self._write_launcher(
+                name,
+                "#!/usr/bin/env bash\nroot=" + root + "/.local/share/" + name + "\n"
+                'cd "$root/versions/$(cat "$root/current")"\n',
+            )
+            verdict, _reason = self.verdict(".local/bin/" + name)
+            self.assertEqual(verdict, ss.VERDICT_IGNORE, spelling)
+
+    def test_slash_slash_launcher_marker_is_recognised(self) -> None:
+        self._write_launcher(
+            "peel",
+            "#!/usr/bin/env node\n// Peel launcher\n"
+            "const root = '" + str(self.home / ".local" / "share" / "peel") + "';\n",
+        )
+        verdict, reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("Peel", reason)
+
+    def test_installer_launcher_named_after_a_different_store_stays_upload(
+        self,
+    ) -> None:
+        # The store must carry the launcher's own name, or the match is a guess.
+        self._installer_launcher("foo", "bar")
+        verdict, _reason = self.verdict(".local/bin/foo")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_a_sibling_store_is_not_the_launchers_store(self) -> None:
+        # `~/.local/share/peel-backup` is not `~/.local/share/peel`.
+        self._write_launcher(
+            "peel",
+            "#!/usr/bin/env bash\n"
+            "root=" + str(self.home / ".local" / "share" / "peel-backup") + "\n"
+            'cd "$root/versions/$(cat "$root/current")"\n',
+        )
+        verdict, _reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_private_installer_launcher_is_still_ignore(self) -> None:
+        # Generation wins over the owner-only doubt: there is nothing to adopt,
+        # so an installer launcher at mode 700 is not turned into a doubt.
+        self._installer_launcher("peel", "peel")
+        os.chmod(self.home / ".local" / "bin" / "peel", 0o700)
+        verdict, reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertIn("Peel", reason)
+
+    def test_owner_script_with_a_share_dir_stays_upload(self) -> None:
+        # Its own store plus its own state, and no version pointer: still the
+        # owner's script, still worth adopting.
+        self._write_launcher(
+            "spindle",
+            "#!/usr/bin/env bash\n"
+            'share="$HOME/.local/share/spindle"\n'
+            'state="$HOME/.local/state/spindle"\n'
+            'mkdir -p "$share" "$state"\n',
+        )
+        verdict, _reason = self.verdict(".local/bin/spindle")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_installer_launcher_outside_local_bin_stays_upload(self) -> None:
+        # Same bytes somewhere else are not a launcher on the PATH.
+        self._installer_launcher("peel", "peel", parent=".config/peel")
+        verdict, _reason = self.verdict(".config/peel/peel")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_installer_launcher_without_the_exec_bit_stays_upload(self) -> None:
+        self._installer_launcher("peel", "peel")
+        os.chmod(self.home / ".local" / "bin" / "peel", 0o644)
+        verdict, _reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_launcher_marker_without_a_tool_store_stays_upload(self) -> None:
+        # "# Foo launcher" alone is a comment the owner may write himself.
+        self._write_launcher(
+            "foo", '#!/bin/bash\n# Foo launcher\nexec "$HOME/Projects/foo/run" "$@"\n'
+        )
+        verdict, _reason = self.verdict(".local/bin/foo")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_the_word_current_without_a_pointer_stays_upload(self) -> None:
+        # `versions/` plus the word "current" in prose is not a version pointer:
+        # the owner's script keeps its own store and is still worth adopting.
+        self._write_launcher(
+            "peel",
+            "#!/usr/bin/env bash\n"
+            "root=" + str(self.home / ".local" / "share" / "peel") + "\n"
+            "# list the current release, then the versions/ folder\n"
+            'ls "$root/versions/" >/dev/null\n',
+        )
+        verdict, _reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_launcher_marker_name_bound_is_enforced(self) -> None:
+        # A name past the bound cannot be a launcher name, so the marker is prose.
+        over = "a" * (ss.INSTALLER_LAUNCHER_NAME_MAX + 1)
+        at = "b" * ss.INSTALLER_LAUNCHER_NAME_MAX
+        for name in (over, at):
+            self._write_launcher(
+                name,
+                "#!/usr/bin/env bash\n# " + name + " launcher\n"
+                "root=" + str(self.home / ".local" / "share" / name) + "\n",
+            )
+        self.assertEqual(self.verdict(".local/bin/" + over)[0], ss.VERDICT_UPLOAD)
+        self.assertEqual(self.verdict(".local/bin/" + at)[0], ss.VERDICT_IGNORE)
+
+    def test_owner_script_with_a_state_path_stays_upload(self) -> None:
+        # The live shape of ~/.local/bin/hyperdyne-crt: own script, own state.
+        self._write_launcher(
+            "hyperdyne-crt",
+            "#!/bin/bash\n"
+            'state_dir="$HOME/.local/state/hyperdyne"\n'
+            'state_file="$state_dir/crt.conf"\n',
+        )
+        verdict, _reason = self.verdict(".local/bin/hyperdyne-crt")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_installer_launcher_with_a_secret_stays_never(self) -> None:
+        token = "ghp_" + "a1B2c3D4" * 5
+        self._installer_launcher("peel", "peel", extra="TOKEN=" + token + "\n")
+        verdict, reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_NEVER)
+        self.assertNotIn(token, reason)
+
+    def test_long_installer_launcher_name_is_capped(self) -> None:
+        # The basename names the tool on the version-pointer branch (no marker),
+        # so a long one must be truncated rather than break the panel row.
+        name = "warehouse-installer-cli-with-a-long-name"
+        self._write_launcher(
+            name,
+            "#!/usr/bin/env bash\n"
+            "root=" + str(self.home / ".local" / "share" / name) + "\n"
+            'cd "$root/versions/$(cat "$root/current")"\n',
+        )
+        verdict, reason = self.verdict(".local/bin/" + name)
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+        self.assertIn("reinstalling", reason.lower())
 
     # --- upload --------------------------------------------------------
 
