@@ -8,6 +8,15 @@ All notable changes to Stow Sync. The format follows
 
 ### Added
 
+- **Theme media no tool backs up is reported, read-only.** Config Sync skips
+  theme image/video assets by design and Omarchy stages a theme's own
+  `backgrounds/` without following symlinks, so a wallpaper living only inside a
+  theme folder was carried by neither tool. `status` now adds a `theme_media`
+  list (only when non-empty) and the panel lists it under **Theme media covered
+  by nothing**, after Hidden and the config-sync crossings: the file, its theme,
+  and **No Stow repo or Config Sync carries this media**. Nothing is counted,
+  nothing is fixed. A file stays silent when it resolves into a watched Stow repo
+  or when its theme holds its own `.git`.
 - **Launchers written by a tool's installer are recognised as generated.** A
   regular, executable file directly inside `~/.local/bin` that points into
   `~/.local/share/<its own name>` and either jumps through a versions directory

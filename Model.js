@@ -2095,6 +2095,32 @@ function overviewGroups(data) {
     groups.push(carried)
   }
 
+  // Theme media no tool backs up: Config Sync skips theme assets and a stowed
+  // theme tree is the only other carrier. Information only, never counted.
+  var themeMedia = d.theme_media || []
+  if (themeMedia.length > 0) {
+    var mediaItems = []
+    for (var m = 0; m < themeMedia.length; m++) {
+      var tm = themeMedia[m] || {}
+      var themeName = String(tm.theme || "")
+      mediaItems.push({
+        type: "themeMedia",
+        path: String(tm.path || ""),
+        theme: themeName,
+        note: String(
+          tm.note ||
+            (themeName ? "theme " + themeName + " \u00b7 no tool carries it" : "no tool carries it")
+        )
+      })
+    }
+    mediaItems.sort(function(a, b) {
+      return compareStrings(a.path, b.path)
+    })
+    var uncovered = overviewGroup("themeMedia", "Theme media covered by nothing", "file", mediaItems)
+    uncovered.subtitle = "Read-only; move it into a Stow repo if it matters"
+    groups.push(uncovered)
+  }
+
   var fixing = unhealthyPackages(d)
   if (fixing.length > 0) {
     groups.push(overviewGroup("fixing", "Needs fixing", "package", fixing))

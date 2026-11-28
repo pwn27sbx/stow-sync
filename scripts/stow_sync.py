@@ -2573,6 +2573,79 @@ def compute_config_sync_crossings(
     return crossings
 
 
+# Media inside a theme folder is carried by neither tool: Config Sync skips
+# theme image/video assets by design (`_CONFIG_SYNC_THEME_ASSET_SUFFIXES`), and
+# Omarchy stages a theme's own `backgrounds/` without following symlinks. Only a
+# Stow repo (or the theme's own git checkout) backs such a file up, so the rest
+# is reported — read-only, never counted — instead of being silently lost.
+_THEME_MEDIA_ROOT = os.path.join(".config", "omarchy", "themes")
+_THEME_BACKGROUNDS_ROOT = os.path.join(".config", "omarchy", "backgrounds")
+_THEME_MEDIA_SUFFIXES = _CONFIG_SYNC_THEME_ASSET_SUFFIXES
+_THEME_MEDIA_SCAN_LIMIT = 4000
+THEME_MEDIA_REASON = "No Stow repo or Config Sync carries this media"
+
+
+def compute_theme_media_uncovered(
+    config: dict[str, Any],
+    owned: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Theme media no tool backs up: not stowed, not Config Sync, not a repo theme.
+
+    Walks ``~/.config/omarchy/themes`` and ``~/.config/omarchy/backgrounds`` with
+    a bounded scan. A file is covered when it resolves into a watched Stow repo
+    (a stowed tree, or a link into one), when Config Sync carries it, or when its
+    theme holds its own ``.git`` under ``themes/`` (reinstalling the theme brings
+    the file back) — that checkout is always looked up in ``themes/``, whichever
+    tree the file came from. Symlinks are never reported: a link is the repo's
+    own file. Any error means "covered", so the panel never blames a file the
+    scan could not read. Past the scan bound the list is truncated, still sorted,
+    and the caller reports what was seen.
+    """
+    home = os.path.normpath(_home_dir())
+    repo_reals = [
+        os.path.realpath(expand_path(repo.get("path", "")))
+        for repo in config.get("repos", [])
+        if isinstance(repo, dict) and repo.get("path")
+    ]
+    themes_root = os.path.join(home, _THEME_MEDIA_ROOT)
+    found: list[dict[str, str]] = []
+    scanned = 0
+    exhausted = False
+    for root_rel in (_THEME_MEDIA_ROOT, _THEME_BACKGROUNDS_ROOT):
+        if exhausted:
+            break
+        root = os.path.join(home, root_rel)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _exc: None):
+            if exhausted:
+                break
+            dirnames.sort()
+            for name in sorted(filenames):
+                if os.path.splitext(name)[1].lower() not in _THEME_MEDIA_SUFFIXES:
+                    continue
+                if scanned >= _THEME_MEDIA_SCAN_LIMIT:
+                    exhausted = True
+                    break
+                scanned += 1
+                full = os.path.join(dirpath, name)
+                if os.path.islink(full):
+                    continue
+                parts = os.path.relpath(full, root).split(os.sep)
+                theme = parts[0] if len(parts) > 1 else ""
+                if _inside_stowed_dir(full, repo_reals):
+                    continue
+                if config_sync_owns(full, owned):
+                    continue
+                if theme and _is_git_checkout(os.path.join(themes_root, theme)):
+                    continue
+                found.append(
+                    {"path": to_tilde(full), "theme": theme, "note": THEME_MEDIA_REASON}
+                )
+    found.sort(key=lambda entry: entry["path"])
+    return found
+
+
 # --------------------------------------------------------------------------
 # Candidate verdicts (README "New config candidates")
 #
@@ -3861,6 +3934,10 @@ def cmd_status(
     crossings = compute_config_sync_crossings(config, repos, config_sync_owned, machine)
     if crossings:
         result["config_sync_crossings"] = crossings
+    # Read-only too: media no tool backs up. Never counted, only when present.
+    theme_media = compute_theme_media_uncovered(config, config_sync_owned)
+    if theme_media:
+        result["theme_media"] = theme_media
     return result
 
 

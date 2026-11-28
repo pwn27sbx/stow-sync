@@ -1550,6 +1550,17 @@ class CandidateVerdictTests(unittest.TestCase):
         verdict, _reason = self.verdict(".local/bin/hyperdyne-crt")
         self.assertEqual(verdict, ss.VERDICT_UPLOAD)
 
+    def test_current_without_the_versions_dir_stays_upload(self) -> None:
+        # Both halves of the version pointer are required.
+        self._write_launcher(
+            "peel",
+            "#!/usr/bin/env bash\n"
+            "root=" + str(self.home / ".local" / "share" / "peel") + "\n"
+            'cat "$root/current"\n',
+        )
+        verdict, _reason = self.verdict(".local/bin/peel")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
     def test_installer_launcher_with_a_secret_stays_never(self) -> None:
         token = "ghp_" + "a1B2c3D4" * 5
         self._installer_launcher("peel", "peel", extra="TOKEN=" + token + "\n")
@@ -2516,6 +2527,92 @@ class StatusIntegrationTests(unittest.TestCase):
         self.assertGreater(rank["conflict"], rank["dirty"])
         self.assertGreater(rank["missing"], rank["conflict"])
         self.assertGreater(rank["operation"], rank["conflict"])
+
+    # --- theme media no tool carries (read-only warning) ----------------
+
+    def test_status_warns_about_theme_media_no_tool_carries(self) -> None:
+        write_config(self.config, [])
+        write(
+            self.home / ".config" / "omarchy" / "themes" / "hyperdyne" / "preview.png",
+            "png\n",
+        )
+        result = self.status()
+        entries = result.get("theme_media") or []
+        self.assertEqual(len(entries), 1, result)
+        self.assertEqual(
+            entries[0]["path"], "~/.config/omarchy/themes/hyperdyne/preview.png"
+        )
+        self.assertEqual(entries[0]["theme"], "hyperdyne")
+        self.assertIn("config sync", entries[0]["note"].lower())
+        # A warning never counts: the summary and the badge stay untouched.
+        self.assertEqual(result["summary"], {"state": "clean", "count": 0})
+
+    def test_theme_media_in_a_stowed_tree_is_not_warned(self) -> None:
+        repo = self._clean_repo({"walls/.config/omarchy/backgrounds/dusk/x.png": "x\n"})
+        write_config(
+            self.config, [{"path": str(repo), "target": str(self.home), "packages": "auto"}]
+        )
+        link = self.home / ".config" / "omarchy" / "backgrounds"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(repo / "walls" / ".config" / "omarchy" / "backgrounds", link)
+        self.assertNotIn("theme_media", self.status())
+
+    def test_theme_media_of_a_repo_theme_is_not_warned(self) -> None:
+        write_config(self.config, [])
+        theme = self.home / ".config" / "omarchy" / "themes" / "tsukiyo"
+        (theme / ".git").mkdir(parents=True)
+        write(theme / "preview.png", "png\n")
+        self.assertNotIn("theme_media", self.status())
+
+    def test_theme_media_in_the_backgrounds_tree_uses_the_theme_checkout(
+        self,
+    ) -> None:
+        # The `.git` lives under themes/, whatever tree the file came from.
+        write_config(self.config, [])
+        (self.home / ".config" / "omarchy" / "themes" / "tsukiyo" / ".git").mkdir(
+            parents=True
+        )
+        write(
+            self.home / ".config" / "omarchy" / "backgrounds" / "tsukiyo" / "a.png",
+            "png\n",
+        )
+        self.assertNotIn("theme_media", self.status())
+
+    def test_theme_media_outside_a_theme_has_no_theme_label(self) -> None:
+        write_config(self.config, [])
+        write(self.home / ".config" / "omarchy" / "backgrounds" / "loose.png", "png\n")
+        entries = self.status().get("theme_media") or []
+        self.assertEqual(len(entries), 1, entries)
+        self.assertEqual(entries[0]["theme"], "")
+
+    def test_theme_media_scan_limit_truncates_a_sorted_list(self) -> None:
+        write_config(self.config, [])
+        for name in ("c.png", "a.png", "b.png"):
+            write(
+                self.home / ".config" / "omarchy" / "backgrounds" / "dusk" / name,
+                "png\n",
+            )
+        config = ss.load_config(str(self.config))
+        with patch.object(ss, "_THEME_MEDIA_SCAN_LIMIT", 2):
+            entries = ss.compute_theme_media_uncovered(config, set())
+        self.assertEqual([e["path"].rsplit("/", 1)[-1] for e in entries], ["a.png", "b.png"])
+
+    def test_theme_media_warning_is_omitted_when_clean(self) -> None:
+        write_config(self.config, [])
+        self.assertNotIn("theme_media", self.status())
+
+    def test_theme_media_owned_by_config_sync_is_not_warned(self) -> None:
+        # The wiring, not just the helper: status must pass the Config Sync set.
+        write_config(self.config, [])
+        media = self.home / ".config" / "omarchy" / "themes" / "dusk" / "preview.png"
+        write(media, "png\n")
+        with patch.object(
+            ss, "_config_sync_inventory", lambda: ({str(media)}, set())
+        ):
+            self.assertNotIn("theme_media", self.status())
+        config = ss.load_config(str(self.config))
+        self.assertEqual(ss.compute_theme_media_uncovered(config, {str(media)}), [])
+        self.assertEqual(len(ss.compute_theme_media_uncovered(config, set())), 1)
 
 
 # --------------------------------------------------------------------------

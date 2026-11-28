@@ -258,7 +258,7 @@ from the file on disk — no network call, no model — and tells you why:
 | `never` | a known credential store, or a secret rule (the same rules the commit scan uses) matches the content: keys, tokens, private keys, chat webhooks (Discord, Slack, Teams), a Sentry DSN or cron check-in URL, a URL that carries a password or a long token, and a setting whose name says secret (`*_WEBHOOK`, `*_DSN`, `*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD` with a non-empty value) | not counted, listed under **Hidden**, says **Never stow this** and offers no Adopt button |
 | `ignore` | tool-generated or machine state, or a path config-sync already carries on this machine: a launcher whose shebang points into a tool-managed environment (uv, pipx, mise, npm), a launcher that carries a tool's regeneration marker (`JUNIE_MANAGED_SHIM`), a launcher **the tool's own installer writes** into `~/.local/bin` (it points into `~/.local/share/<its own name>` and either jumps through `versions/` and `current` or carries a `<Tool> launcher` header comment), caches, logs, history (`*history*`, `recent*`, `state*.json`, `sessions/`, `logs/`), lock files, databases, backups, temp files, a file that only names paths installed on this machine, a file byte-identical to the copy a package installs under `/usr/lib/systemd/user` or `/usr/share/applications`, or an empty folder (or one holding only empty folders) — there is nothing to adopt, or another tool already owns it | not counted, listed under **Hidden**, says **Recommended: Ignore**, can still be adopted by hand |
 | `upload` | a small text config (up to 128 KB, valid UTF-8) with no secret, no machine-specific path and no group/other read; a hand-written file with comments counts as extra confidence | counted, listed first, says **Recommended: Adopt** with an accented Adopt button |
-| `review` | anything else: binary, oversized, a directory with mixed contents, an entry the scan could not read, a file only its owner can read (mode `600` or any mode without group/other read), or a user unit whose `ExecStart` (or a `.timer`/`.path` whose service) runs a script in `~/Projects` | counted, says **Suggested: Ignore** with the accented Ignore button |
+| `review` | anything else: binary, oversized, a directory with mixed contents, an entry the scan could not read, a file only its owner can read (mode `600` or any mode without group/other read — unless an `ignore` rule already decided it, as a generated launcher can be), or a user unit whose `ExecStart` (or a `.timer`/`.path` whose service) runs a script in `~/Projects` | counted, says **Suggested: Ignore** with the accented Ignore button |
 
 The reasons are plain, specific sentences: an `upload` reason names the file and
 what the bytes show ("config.toml: ui, notifications, app; no secret match",
@@ -466,6 +466,22 @@ clearer reason. The same goes for a generated launcher such as
 entry that covers something config-sync does not
 carry, such as `~/.config/omarchy-backup.*`: that folder is config-sync's Apply
 backup and never travels in its repo.
+
+## Theme media no tool carries
+
+Omarchy themes carry images and videos that **neither tool backs up**: Config
+Sync skips theme image/video assets by design, and Omarchy stages a theme's own
+`backgrounds/` without following symlinks. A file is safe when it resolves into
+a Stow repo (a stowed theme tree, or a link into one) or when its theme holds its
+own `.git` (reinstalling the theme brings the file back).
+
+`status` adds `theme_media` — only when there is something to report — and the
+panel lists it in a read-only group, **Theme media covered by nothing**, after
+**Hidden** and **Also carried by config-sync**. Each row names the file and its
+theme, and says **No Stow repo or Config Sync carries this media**. It is
+information: no action, never counted in the status sentence, the badge or a
+notification, and nothing moves for you. The scan is bounded and read-only, and
+any error counts as covered, so a file the scan could not read is never blamed.
 
 ## New machine
 

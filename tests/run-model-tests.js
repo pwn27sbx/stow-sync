@@ -3078,6 +3078,68 @@ test("overviewGroups adds no crossings group without crossings", () => {
   same(Model.overviewGroups(data).map((g) => g.key), [])
 })
 
+test("overviewGroups adds the theme-media group after the crossings", () => {
+  const data = {
+    repos: [],
+    candidates: [verdictCandidate("~/.config/kitty", "ignore")],
+    config_sync_crossings: [
+      { path: "~/.config/kitty/kitty.conf", package: "kitty", repo_rel: "kitty/.config/kitty/kitty.conf" }
+    ],
+    theme_media: [
+      {
+        path: "~/.config/omarchy/themes/nochebuena/preview.png",
+        theme: "nochebuena",
+        note: "No Stow repo or Config Sync carries this media"
+      },
+      {
+        path: "~/.config/omarchy/themes/hyperdyne/preview.png",
+        theme: "hyperdyne",
+        note: "No Stow repo or Config Sync carries this media"
+      }
+    ]
+  }
+  const groups = Model.overviewGroups(data)
+  same(groups.map((g) => g.key), ["hiddenConfigs", "configSync", "themeMedia"])
+  const uncovered = groups[2]
+  assert.equal(uncovered.title, "Theme media covered by nothing")
+  assert.equal(uncovered.count, 2)
+  assert.equal(uncovered.unit, "files")
+  assert.equal(uncovered.subtitle, "Read-only; move it into a Stow repo if it matters")
+  assert.equal(uncovered.actionText, undefined)
+  same(uncovered.items.map((i) => i.path), [
+    "~/.config/omarchy/themes/hyperdyne/preview.png",
+    "~/.config/omarchy/themes/nochebuena/preview.png"
+  ])
+  same(uncovered.items.map((i) => i.type), ["themeMedia", "themeMedia"])
+  same(uncovered.items.map((i) => i.theme), ["hyperdyne", "nochebuena"])
+  assert.equal(uncovered.items[0].note, "No Stow repo or Config Sync carries this media")
+})
+
+test("overviewGroups adds no theme-media group when clean", () => {
+  const data = { repos: [], candidates: [], theme_media: [] }
+  same(Model.overviewGroups(data).map((g) => g.key), [])
+})
+
+test("theme media never change the counted configs or the badge", () => {
+  const withMedia = {
+    repos: [],
+    candidates: [verdictCandidate("~/.config/nuncio", "upload")],
+    summary: { state: "clean", count: 1 },
+    theme_media: [
+      { path: "~/.config/omarchy/themes/dusk/preview.png", theme: "dusk", note: "x" }
+    ]
+  }
+  const withoutMedia = {
+    repos: [],
+    candidates: [verdictCandidate("~/.config/nuncio", "upload")],
+    summary: { state: "clean", count: 1 }
+  }
+  assert.equal(Model.badgeCount(withMedia), Model.badgeCount(withoutMedia))
+  assert.equal(Model.badgeCount(withMedia), 1)
+  const fresh = Model.overviewGroups(withMedia).find((g) => g.key === "newConfigs")
+  assert.equal(fresh.count, 1)
+})
+
 test("crossings never change the counted configs or the badge", () => {
   const withCrossings = {
     repos: [],
