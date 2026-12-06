@@ -2405,6 +2405,187 @@ class CandidateVerdictTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["count"], 1)
 
 
+class OmarchyDefaultVerdictTests(unittest.TestCase):
+    """Omarchy's own defaults are never offered as Adopt (Unit B)."""
+
+    def setUp(self) -> None:
+        self.env = TempHome()
+        self.addCleanup(self.env.close)
+        self.home = self.env.home
+        self.omarchy = self.env.root / "omarchy"
+        (self.omarchy / "config").mkdir(parents=True)
+        self._patch = patch.dict(
+            os.environ,
+            {"HOME": str(self.home), "OMARCHY_PATH": str(self.omarchy)},
+        )
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self._package = patch.object(ss, "_package_owner", lambda _path: "")
+        self._package.start()
+        self.addCleanup(self._package.stop)
+
+    def default(self, rel: str, content: str) -> None:
+        write(self.omarchy / "config" / rel, content)
+
+    def candidate(self, rel: str, content: str) -> None:
+        write(self.home / ".config" / rel, content)
+
+    def verdict(self, rel: str):
+        return ss.candidate_verdict(str(self.home / ".config" / rel))
+
+    def plugin_file(self, plugin: str, rel: str, content: str) -> Path:
+        path = self.home / ".config" / "omarchy" / "plugins" / plugin / rel
+        write(path, content)
+        return path
+
+    def plugin_manifest(self, plugin: str, name: str) -> None:
+        write(
+            self.home / ".config" / "omarchy" / "plugins" / plugin / "manifest.json",
+            '{"name": ' + json.dumps(name) + "}\n",
+        )
+
+    # --- identical default ---------------------------------------------
+
+    def test_identical_default_folder_is_ignored(self) -> None:
+        self.default("cliamp/config.toml", "[player]\nvolume = 1\n")
+        self.candidate("cliamp/config.toml", "[player]\nvolume = 1\n")
+        verdict, reason = self.verdict("cliamp")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, "Same as Omarchy's default; omarchy refresh restores it")
+
+    def test_identical_default_single_file_is_ignored(self) -> None:
+        self.default("mimeapps.list", "[Default Applications]\n")
+        self.candidate("mimeapps.list", "[Default Applications]\n")
+        verdict, reason = self.verdict("mimeapps.list")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, "Same as Omarchy's default; omarchy refresh restores it")
+
+    def test_default_folder_with_an_extra_file_is_not_identical(self) -> None:
+        self.default("cliamp/config.toml", "a = 1\n")
+        self.candidate("cliamp/config.toml", "a = 1\n")
+        self.candidate("cliamp/extra.toml", "b = 2\n")
+        verdict, reason = self.verdict("cliamp")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
+
+    # --- default written by a plugin -----------------------------------
+
+    def test_edited_default_written_by_a_plugin_is_ignored(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        self.plugin_file(
+            "io.github.nobledoodle.omarchroma",
+            "lib/hyprchroma-icons",
+            'path = $HOME/.config/qtengine/config.json\n',
+        )
+        self.plugin_manifest("io.github.nobledoodle.omarchroma", "Omarchroma")
+        verdict, reason = self.verdict("qtengine")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, "Written by Omarchroma; let the plugin own it")
+
+    def test_piecewise_xdg_path_names_the_plugin(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        self.plugin_file(
+            "io.github.nobledoodle.omarchroma",
+            "lib/hyprchroma-icons",
+            'theme = _xdg("XDG_CONFIG_HOME", ".config") / "qtengine" / "config.json"\n',
+        )
+        self.plugin_manifest("io.github.nobledoodle.omarchroma", "Omarchroma")
+        verdict, reason = self.verdict("qtengine")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertEqual(reason, "Written by Omarchroma; let the plugin own it")
+
+    def test_os_path_join_names_the_plugin(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        self.plugin_file(
+            "io.github.nobledoodle.omarchroma",
+            "lib/hyprchroma-icons",
+            "path = os.path.join(base, 'qtengine', 'config.json')\n",
+        )
+        self.plugin_manifest("io.github.nobledoodle.omarchroma", "Omarchroma")
+        self.assertEqual(self.verdict("qtengine")[0], ss.VERDICT_IGNORE)
+
+    def test_plugin_quoting_only_a_folder_is_not_a_writer(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        self.plugin_file("vendor.theme", "ui/Thing.qml", 'property string cfg: "folio"\n')
+        verdict, reason = self.verdict("qtengine")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
+
+    def test_plugin_readme_and_tests_are_not_searched(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        self.plugin_file("vendor.theme", "README.md", "~/.config/qtengine/config.json\n")
+        self.plugin_file("vendor.theme", "tests/test.py", "'~/.config/qtengine/config.json'\n")
+        verdict, reason = self.verdict("qtengine")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
+
+    def test_sync_tool_plugins_are_not_searched(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        for plugin in ("pwnsxb.stow-sync", "gladimdim.config-sync"):
+            self.plugin_file(plugin, "lib/x", '".config/qtengine/config.json"\n')
+        verdict, reason = self.verdict("qtengine")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
+
+    def test_edited_default_without_a_writer_is_review(self) -> None:
+        self.default("cliamp/config.toml", "volume = 1\n")
+        self.candidate("cliamp/config.toml", "volume = 2\n")
+        verdict, reason = self.verdict("cliamp")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
+
+    def test_config_without_a_counterpart_keeps_todays_verdict(self) -> None:
+        self.candidate("folio/config.toml", "start_hidden = true\n")
+        verdict, reason = self.verdict("folio")
+        self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+        self.assertIn("config.toml", reason)
+
+    def test_secret_inside_an_identical_default_is_still_never(self) -> None:
+        secret = "OPENAI=sk-" + "z9Y8x7W6" * 4 + "\n"
+        self.default("tool/env", secret)
+        self.candidate("tool/env", secret)
+        verdict, reason = self.verdict("tool")
+        self.assertEqual(verdict, ss.VERDICT_NEVER)
+        self.assertIn("OpenAI key", reason)
+
+    def test_omarchy_root_off_keeps_todays_verdicts(self) -> None:
+        self.default("zz-nocounterpart/config.toml", "a = 1\n")
+        self.candidate("zz-nocounterpart/config.toml", "a = 1\n")
+        for value in ("", "relative/path", str(self.env.root / "missing")):
+            with self.subTest(value):
+                with patch.dict(os.environ, {"OMARCHY_PATH": value}):
+                    verdict, _reason = self.verdict("zz-nocounterpart")
+                self.assertEqual(verdict, ss.VERDICT_UPLOAD)
+
+    def test_long_plugin_name_still_fits_the_reason(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        self.plugin_file("vendor.long", "lib/x", '".config/qtengine/config.json"\n')
+        self.plugin_manifest("vendor.long", "x" * 40)
+        verdict, reason = self.verdict("qtengine")
+        self.assertEqual(verdict, ss.VERDICT_IGNORE)
+        self.assertTrue(reason.startswith("Written by "), reason)
+        self.assertLessEqual(len(reason), ss.MAX_REASON_CHARS)
+
+    def test_writer_index_is_built_once_per_annotate_call(self) -> None:
+        for name in ("qtengine", "cliamp"):
+            self.default(name + "/config", "a = 1\n")
+            self.candidate(name + "/config", "b = 2\n")
+        candidates = [
+            {"path": str(self.home / ".config" / name), "known": False}
+            for name in ("qtengine", "cliamp")
+        ]
+        with patch.object(ss, "_plugin_writer_index", wraps=ss._plugin_writer_index) as spy:
+            ss.annotate_verdicts(candidates)
+        self.assertEqual(spy.call_count, 1)
+
+
 # --------------------------------------------------------------------------
 # T12 status integration: real package health, candidates, summary
 # --------------------------------------------------------------------------

@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 
@@ -3383,6 +3384,332 @@ def _packaged_file_reason(path: str) -> str:
     return "Same as a packaged file; package updates bypass it"
 
 
+# Omarchy's own defaults live in `$OMARCHY_PATH/config/<name>` (packaged under
+# `/usr/share/omarchy/config`). A user copy that matches the default byte for
+# byte is not config to adopt: `omarchy refresh` restores it. A default a plugin
+# rewrites belongs to that plugin, and one the owner edited is only a doubt.
+# Only direct children of `~/.config` are compared, exactly like the packaged
+# copy rule above.
+_OMARCHY_DEFAULT_ROOT = "/usr/share/omarchy"
+OMARCHY_DEFAULT_REASON = "Same as Omarchy's default; omarchy refresh restores it"
+OMARCHY_EDITED_REASON = "Omarchy default with your edits; check before stowing"
+_OMARCHY_PLUGIN_REASON_HEAD = "Written by "
+_OMARCHY_PLUGIN_REASON_TAIL = "; let the plugin own it"
+_OMARCHY_PLUGINS_ROOT = os.path.join(".config", "omarchy", "plugins")
+# Whole-tree sync tools quote every config they carry; they never decide that a
+# specific default belongs to them.
+_OMARCHY_SYNC_PLUGINS = frozenset({"pwnsxb.stow-sync", "gladimdim.config-sync"})
+_OMARCHY_PLUGIN_CODE_SUFFIXES = (".py", ".sh", ".js", ".qml")
+_OMARCHY_PLUGIN_CODE_DIRS = ("bin", "lib")
+_OMARCHY_PLUGIN_SKIP_DIRS = frozenset({".git", "node_modules", "tests", "test", "docs"})
+_OMARCHY_PLUGIN_SCAN_LIMIT = 4000
+_OMARCHY_PLUGIN_FILE_MAX_BYTES = 2 * 1024 * 1024
+# The narrow target forms a plugin may use for a config file. The literal path
+# is matched anywhere in the file; the piecewise and `os.path.join` forms only
+# pair a name with a file, never a bare folder.
+_OMARCHY_PLUGIN_PATH_RE = re.compile(
+    r"(?:\.config|XDG_CONFIG_HOME)[/\\]([A-Za-z0-9._@+-]+)[/\\]([A-Za-z0-9._@+-]+)"
+)
+_OMARCHY_PLUGIN_PIECE_RE = re.compile(
+    r"""/\s*["']([A-Za-z0-9._@+-]+)["']\s*/\s*["']([A-Za-z0-9._@+-]+)["']"""
+)
+_OMARCHY_PLUGIN_JOIN_RE = re.compile(r"os\.path\.join\(([^)\n]*)\)")
+_OMARCHY_PLUGIN_QUOTED_RE = re.compile(r"""["']([^"']+)["']""")
+
+
+def _omarchy_config_root() -> str:
+    """``$OMARCHY_PATH/config`` when it is a real directory, else ``""``.
+
+    Read at call time, never at import. An empty value falls back to the
+    packaged path; a relative path or a missing directory turns the whole
+    feature off, so today's verdicts stay.
+    """
+    base = os.environ.get("OMARCHY_PATH") or _OMARCHY_DEFAULT_ROOT
+    if not os.path.isabs(base):
+        return ""
+    root = os.path.join(base, "config")
+    return root if os.path.isdir(root) else ""
+
+
+def _omarchy_counterpart(path: str) -> str:
+    """Omarchy default a direct ``~/.config`` child mirrors, else ``""``.
+
+    Only a top-level candidate counts, and the kinds must match: a file maps to
+    a file, a folder to a folder. A symlink candidate never has a counterpart.
+    """
+    root = _omarchy_config_root()
+    if not root:
+        return ""
+    home = os.path.normpath(_home_dir())
+    norm = os.path.normpath(path)
+    if os.path.dirname(norm) != os.path.join(home, ".config"):
+        return ""
+    if os.path.islink(norm):
+        return ""
+    other = os.path.join(root, os.path.basename(norm))
+    if os.path.isdir(norm):
+        return other if os.path.isdir(other) else ""
+    if os.path.isfile(norm):
+        return other if os.path.isfile(other) else ""
+    return ""
+
+
+def _omarchy_tree_files(root: str) -> dict[str, str] | None:
+    """Relative path → full path for every regular file under ``root``.
+
+    Symlinks are skipped, and ``None`` means the walk hit a bound or could not
+    read something, so the caller falls through to today's verdict.
+    """
+    files: dict[str, str] = {}
+    entries = 0
+    unreadable = False
+
+    def _onerror(_exc: OSError) -> None:
+        nonlocal unreadable
+        unreadable = True
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_onerror):
+        dirnames.sort()
+        entries += len(dirnames) + len(filenames)
+        if entries > VERDICT_DIR_MAX_ENTRIES:
+            return None
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            files[os.path.relpath(full, root)] = full
+    if unreadable:
+        return None
+    return files
+
+
+def _omarchy_identical(path: str, counterpart: str) -> bool | None:
+    """True when the candidate mirrors the default byte for byte.
+
+    ``None`` means the comparison hit a bound and is unknown, so the caller
+    keeps today's verdict instead of guessing.
+    """
+    if not os.path.isdir(path):
+        return _same_file_bytes(path, counterpart)
+    left = _omarchy_tree_files(path)
+    right = _omarchy_tree_files(counterpart)
+    if left is None or right is None:
+        return None
+    if set(left) != set(right):
+        return False
+    for rel, full in left.items():
+        if not _same_file_bytes(full, right[rel]):
+            return False
+    return True
+
+
+def _omarchy_dir_secret(path: str) -> str | None:
+    """Secret reason inside a candidate folder, bounded; ``None`` is unknown.
+
+    The same walk bounds and symlink rule as ``_directory_verdict``, so a secret
+    deeper in the tree still wins over the default rules. ``None`` means a bound
+    was hit, and the caller falls through to today's full verdict.
+    """
+    entries = 0
+    read_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(path, onerror=lambda _exc: None):
+        dirnames.sort()
+        entries += len(dirnames) + len(filenames)
+        if entries > VERDICT_DIR_MAX_ENTRIES:
+            return None
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                return None
+            if read_bytes + min(size, VERDICT_FILE_MAX_BYTES) > VERDICT_DIR_MAX_BYTES:
+                return None
+            read_bytes += min(size, VERDICT_FILE_MAX_BYTES)
+            text, _state = _candidate_text(full, VERDICT_FILE_MAX_BYTES)
+            rule = _secret_rule(text)
+            if rule:
+                return _secret_reason(rule, full)
+    return ""
+
+
+def _plugin_code_file(rel: str) -> bool:
+    """True for a plugin file whose text may name a config target."""
+    name = os.path.basename(rel)
+    if name.endswith(_OMARCHY_PLUGIN_CODE_SUFFIXES):
+        return True
+    if os.path.splitext(name)[1]:
+        return False
+    parts = rel.split(os.sep)
+    return len(parts) > 1 and parts[0] in _OMARCHY_PLUGIN_CODE_DIRS
+
+
+def _plugin_code_files(plugin_dir: str):
+    """Code files inside one plugin, skipping docs, tests and vendor trees."""
+    for dirpath, dirnames, filenames in os.walk(plugin_dir, onerror=lambda _exc: None):
+        dirnames[:] = sorted(d for d in dirnames if d not in _OMARCHY_PLUGIN_SKIP_DIRS)
+        for name in sorted(filenames):
+            if name.startswith("README") or name.endswith(".md"):
+                continue
+            full = os.path.join(dirpath, name)
+            if _plugin_code_file(os.path.relpath(full, plugin_dir)):
+                yield full
+
+
+def _plugin_targets(text: str) -> set[str]:
+    """``<name>/<file>`` pairs a plugin's code names for a config file."""
+    keys: set[str] = set()
+    for match in _OMARCHY_PLUGIN_PATH_RE.finditer(text):
+        keys.add(match.group(1) + "/" + match.group(2))
+    for match in _OMARCHY_PLUGIN_PIECE_RE.finditer(text):
+        keys.add(match.group(1) + "/" + match.group(2))
+    for match in _OMARCHY_PLUGIN_JOIN_RE.finditer(text):
+        args = _OMARCHY_PLUGIN_QUOTED_RE.findall(match.group(1))
+        if len(args) >= 2:
+            keys.add(args[-2] + "/" + args[-1])
+    return keys
+
+
+def _plugin_display_name(plugin_dir: str, fallback: str) -> str:
+    """Plugin name from its manifest, else the directory name, no controls."""
+    try:
+        with open(os.path.join(plugin_dir, "manifest.json"), "rb") as handle:
+            data = json.loads(handle.read(VERDICT_FILE_MAX_BYTES).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return fallback
+    name = data.get("name") if isinstance(data, dict) else None
+    if not isinstance(name, str):
+        return fallback
+    clean = "".join(ch for ch in name if unicodedata.category(ch)[0] != "C").strip()
+    return clean or fallback
+
+
+def _plugin_writer_index() -> dict[str, str]:
+    """Every config target installed plugins name, mapped to the plugin.
+
+    Built in memory, once per ``annotate_verdicts`` call, and only when a
+    candidate needs it. Bounded and read-only.
+    """
+    home = os.path.normpath(_home_dir())
+    root = os.path.join(home, _OMARCHY_PLUGINS_ROOT)
+    index: dict[str, str] = {}
+    try:
+        plugins = sorted(os.listdir(root))
+    except OSError:
+        return index
+    scanned = 0
+    for plugin in plugins:
+        if plugin in _OMARCHY_SYNC_PLUGINS:
+            continue
+        plugin_dir = os.path.join(root, plugin)
+        if not os.path.isdir(plugin_dir):
+            continue
+        display = _plugin_display_name(plugin_dir, plugin)
+        for code in _plugin_code_files(plugin_dir):
+            if scanned >= _OMARCHY_PLUGIN_SCAN_LIMIT:
+                return index
+            try:
+                if os.path.getsize(code) > _OMARCHY_PLUGIN_FILE_MAX_BYTES:
+                    continue
+                with open(code, "rb") as handle:
+                    text = handle.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            scanned += 1
+            for key in _plugin_targets(text):
+                index.setdefault(key, display)
+    return index
+
+
+def _plugin_writer_reason(name: str) -> str:
+    """Reason naming the plugin; the conclusion always survives the cap."""
+    room = (
+        MAX_REASON_CHARS
+        - len(_OMARCHY_PLUGIN_REASON_HEAD)
+        - len(_OMARCHY_PLUGIN_REASON_TAIL)
+    )
+    if len(name) > room:
+        name = name[: max(1, room - 1)].rstrip(" .-+_") + "\u2026"
+    return _OMARCHY_PLUGIN_REASON_HEAD + name + _OMARCHY_PLUGIN_REASON_TAIL
+
+
+def _candidate_top_files(path: str) -> list[str]:
+    """Names of the files a candidate holds at its top level (or itself)."""
+    if os.path.isfile(path):
+        return [os.path.basename(path)]
+    try:
+        with os.scandir(path) as entries:
+            return sorted(
+                entry.name for entry in entries if entry.is_file(follow_symlinks=False)
+            )
+    except OSError:
+        return []
+
+
+def _omarchy_plugin_writer(path: str, index: dict[str, str]) -> str:
+    """Plugin that names a file inside the candidate, else ``""``."""
+    if not index:
+        return ""
+    name = os.path.basename(os.path.normpath(path))
+    for file in _candidate_top_files(path):
+        plugin = index.get(name + "/" + file)
+        if plugin:
+            return plugin
+    return ""
+
+
+def _omarchy_default_verdict(
+    path: str,
+    writers: dict[str, str] | None = None,
+) -> tuple[str, str] | None:
+    """Verdict for a candidate that mirrors an Omarchy default, else ``None``.
+
+    Order: a secret anywhere is ``never``; a byte-identical default is
+    ``ignore``; a default a plugin names the file of is ``ignore``; any other
+    default is ``review`` (edited, or produced by something else). ``None``
+    means "no counterpart" or "a bound was hit", so today's verdict applies.
+    """
+    counterpart = _omarchy_counterpart(path)
+    if not counterpart:
+        return None
+    if os.path.isdir(path):
+        secret = _omarchy_dir_secret(path)
+        if secret is None:
+            return None
+        if secret:
+            return VERDICT_NEVER, secret
+    identical = _omarchy_identical(path, counterpart)
+    if identical is None:
+        return None
+    if identical:
+        return VERDICT_IGNORE, OMARCHY_DEFAULT_REASON
+    index = writers if writers is not None else _plugin_writer_index()
+    plugin = _omarchy_plugin_writer(path, index)
+    if plugin:
+        return VERDICT_IGNORE, _plugin_writer_reason(plugin)
+    return VERDICT_REVIEW, OMARCHY_EDITED_REASON
+
+
+def _omarchy_writers_for(candidates: list[dict[str, Any]]) -> dict[str, str] | None:
+    """Writer index for one ``annotate_verdicts`` call, built at most once.
+
+    Only a candidate that has a counterpart and differs can need it, so a run
+    that touches no edited default never reads a plugin.
+    """
+    for candidate in candidates:
+        if candidate.get("known"):
+            continue
+        path = os.path.normpath(expand_path(str(candidate.get("path", ""))))
+        counterpart = _omarchy_counterpart(path)
+        if not counterpart:
+            continue
+        if _omarchy_identical(path, counterpart) is False:
+            return _plugin_writer_index()
+    return None
+
+
 def _tool_env_tool(text: str) -> str:
     """Tool name when ``text`` holds a path into a tool-managed environment."""
     for fragment, tool in _TOOL_ENV_FRAGMENTS:
@@ -3510,20 +3837,24 @@ def _mixed_dir_reason(text_names: list[str], ignored_names: list[str]) -> str:
     return _cap_line(shown + "; " + tail)
 
 
-def _file_verdict(path: str) -> tuple[str, str]:
+def _file_verdict(
+    path: str,
+    writers: dict[str, str] | None = None,
+) -> tuple[str, str]:
     """Verdict for one regular file: a plain file candidate or a walk entry.
 
     Order, first match wins: a secret in the readable bytes is ``never`` — even
     when the file is binary or oversized, only the head beyond the read bound is
     unseen; a tool-generated launcher (a tool-env shebang or a shim marker), a
-    machine-state name, or a byte-identical copy of a packaged system file is
+    machine-state name, a byte-identical copy of a packaged system file, or a
+    copy of an Omarchy default (identical, or written by a plugin) is
     ``ignore``;
-    readable text nobody but the owner can read, or a unit bound to a project,
-    is ``review``; readable text with no machine-specific path is ``upload``;
-    anything binary, oversized or referring to this machine's tool installs is
-    ``review``. A machine-state name still decides when the content is not
-    readable text: a real SQLite file is binary, and its name already says
-    machine state.
+    readable text nobody but the owner can read, a unit bound to a project, or an
+    edited Omarchy default is ``review``; readable text with no machine-specific
+    path is ``upload``; anything binary, oversized or referring to this
+    machine's tool installs is ``review``. A machine-state name still decides
+    when the content is not readable text: a real SQLite file is binary, and its
+    name already says machine state.
     """
     text, state = _candidate_text(path, VERDICT_FILE_MAX_BYTES)
     rule = _secret_rule(text)
@@ -3548,9 +3879,14 @@ def _file_verdict(path: str) -> tuple[str, str]:
             return VERDICT_IGNORE, telemetry_reason
         if _tool_env_tool(text):
             return VERDICT_IGNORE, TOOL_PATH_REASON
+        omarchy = _omarchy_default_verdict(path, writers)
+        if omarchy is not None and omarchy[0] != VERDICT_REVIEW:
+            return omarchy
         copy_reason = _packaged_file_reason(path)
         if copy_reason:
             return VERDICT_IGNORE, copy_reason
+        if omarchy is not None:
+            return omarchy
         private = _owner_only_mode(path)
         if private:
             return VERDICT_REVIEW, _private_file_reason(path, private)
@@ -3681,22 +4017,30 @@ def _directory_verdict(path: str) -> tuple[str, str]:
     return VERDICT_UPLOAD, _group_upload_reason(text_names)
 
 
-def candidate_verdict(path: str) -> tuple[str, str]:
+def candidate_verdict(
+    path: str,
+    writers: dict[str, str] | None = None,
+) -> tuple[str, str]:
     """Deterministic ``(verdict, reason)`` for one candidate path.
 
     ``path`` must already be expanded (``~`` resolved), which is what
     :func:`annotate_verdicts` does for the candidate list. A credential store or
     a secret inside the content is ``never``; tool-generated files, machine
-    state, app history and byte-identical copies of packaged system files are
-    ``ignore``; a file only its owner can read, or a unit bound to a
-    project, is ``review``; a small text config with no machine-specific path is
-    ``upload``; everything else is ``review`` (the owner decides).
+    state, app history, byte-identical copies of packaged system files and
+    Omarchy defaults nobody edited are ``ignore``; a file only its owner can
+    read, a unit bound to a project, or an edited Omarchy default is ``review``;
+    a small text config with no machine-specific path is ``upload``; everything
+    else is ``review`` (the owner decides). ``writers`` is the plugin index a
+    caller already built; ``None`` builds it on demand.
     """
     if _is_credential_candidate(path):
         return VERDICT_NEVER, NEVER_CREDENTIAL_REASON
     if os.path.isdir(path):
+        omarchy = _omarchy_default_verdict(path, writers)
+        if omarchy is not None:
+            return omarchy
         return _directory_verdict(path)
-    return _file_verdict(path)
+    return _file_verdict(path, writers)
 
 
 def annotate_verdicts(
@@ -3720,6 +4064,7 @@ def annotate_verdicts(
     exactly as before.
     """
     pending = config_sync_pending or set()
+    writers = _omarchy_writers_for(candidates)
     for candidate in candidates:
         path = expand_path(str(candidate.get("path", "")))
         norm = os.path.normpath(path)
@@ -3729,7 +4074,7 @@ def annotate_verdicts(
             candidate["verdict"] = VERDICT_IGNORE if owned else ""
             candidate["reason"] = cs_reason if owned else ""
             continue
-        verdict, reason = candidate_verdict(path)
+        verdict, reason = candidate_verdict(path, writers)
         if verdict != VERDICT_NEVER and config_sync_owns(path, config_sync_owned):
             verdict, reason = VERDICT_IGNORE, cs_reason
         candidate["verdict"] = verdict

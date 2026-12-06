@@ -256,9 +256,9 @@ from the file on disk — no network call, no model — and tells you why:
 | Verdict | When | In the panel |
 | --- | --- | --- |
 | `never` | a known credential store, or a secret rule (the same rules the commit scan uses) matches the content: keys, tokens, private keys, chat webhooks (Discord, Slack, Teams), a Sentry DSN or cron check-in URL, a URL that carries a password or a long token, and a setting whose name says secret (`*_WEBHOOK`, `*_DSN`, `*_TOKEN`, `*_SECRET`, `*_KEY`, `*_PASSWORD` with a non-empty value) | not counted, listed under **Hidden**, says **Never stow this** and offers no Adopt button |
-| `ignore` | tool-generated or machine state, or a path config-sync already carries on this machine: a launcher whose shebang points into a tool-managed environment (uv, pipx, mise, npm), a launcher that carries a tool's regeneration marker (`JUNIE_MANAGED_SHIM`), a launcher **the tool's own installer writes** into `~/.local/bin` (it points into `~/.local/share/<its own name>` and either jumps through `versions/` and `current` or carries a `<Tool> launcher` header comment), caches, logs, history (`*history*`, `recent*`, `state*.json`, `sessions/`, `logs/`), lock files, databases, backups, temp files, a file that only names paths installed on this machine, a file byte-identical to the copy a package installs under `/usr/lib/systemd/user` or `/usr/share/applications`, or an empty folder (or one holding only empty folders) — there is nothing to adopt, or another tool already owns it | not counted, listed under **Hidden**, says **Recommended: Ignore**, can still be adopted by hand |
+| `ignore` | tool-generated or machine state, or a path config-sync already carries on this machine: a launcher whose shebang points into a tool-managed environment (uv, pipx, mise, npm), a launcher that carries a tool's regeneration marker (`JUNIE_MANAGED_SHIM`), a launcher **the tool's own installer writes** into `~/.local/bin` (it points into `~/.local/share/<its own name>` and either jumps through `versions/` and `current` or carries a `<Tool> launcher` header comment), caches, logs, history (`*history*`, `recent*`, `state*.json`, `sessions/`, `logs/`), lock files, databases, backups, temp files, a file that only names paths installed on this machine, a file byte-identical to the copy a package installs under `/usr/lib/systemd/user` or `/usr/share/applications`, a copy of an Omarchy default (`$OMARCHY_PATH/config/<name>`) that matches byte for byte or that an installed plugin names file and all, or an empty folder (or one holding only empty folders) — there is nothing to adopt, or another tool already owns it | not counted, listed under **Hidden**, says **Recommended: Ignore**, can still be adopted by hand |
 | `upload` | a small text config (up to 128 KB, valid UTF-8) with no secret, no machine-specific path and no group/other read; a hand-written file with comments counts as extra confidence | counted, listed first, says **Recommended: Adopt** with an accented Adopt button |
-| `review` | anything else: binary, oversized, a directory with mixed contents, an entry the scan could not read, a file only its owner can read (mode `600` or any mode without group/other read — unless an `ignore` rule already decided it, as a generated launcher can be), or a user unit whose `ExecStart` (or a `.timer`/`.path` whose service) runs a script in `~/Projects` | counted, says **Suggested: Ignore** with the accented Ignore button |
+| `review` | anything else: binary, oversized, a directory with mixed contents, an entry the scan could not read, a file only its owner can read (mode `600` or any mode without group/other read — unless an `ignore` rule already decided it, as a generated launcher can be), an Omarchy default the owner edited (same name and kind, different bytes, no plugin naming it), or a user unit whose `ExecStart` (or a `.timer`/`.path` whose service) runs a script in `~/Projects` | counted, says **Suggested: Ignore** with the accented Ignore button |
 
 The reasons are plain, specific sentences: an `upload` reason names the file and
 what the bytes show ("config.toml: ui, notifications, app; no secret match",
@@ -312,6 +312,34 @@ A folder that mixes uploadable text with ignored entries stays `review`
 not config", "config.toml; app.log is not config"), because adopting a directory
 copies **every** file in it: the ignored files cannot be left behind, so Stow
 Sync never recommends that adopt.
+
+### Omarchy's own defaults
+
+A direct child of `~/.config` is also compared, 1:1 by name and kind, with the
+same path under Omarchy's config tree — `$OMARCHY_PATH/config`, or
+`/usr/share/omarchy/config` when the variable is unset. `omarchy refresh`
+restores those files, so a user copy that matches the default byte for byte (a
+folder counts only when every file matches and nothing extra is inside) is
+`ignore`: **Same as Omarchy's default; omarchy refresh restores it**.
+
+A default that differs can still be owned by a plugin. When an installed plugin
+under `~/.config/omarchy/plugins/` names a specific file inside the candidate —
+`.config/<name>/<file>`, `XDG_CONFIG_HOME/<name>/<file>`, the piecewise
+`/ "<name>" / "<file>"` form or `os.path.join(…, "<name>", "<file>")` — the
+candidate is `ignore` with **Written by `<Plugin>`; let the plugin own it**; the
+live case is Omarchroma rewriting `~/.config/qtengine/config.json`. Only code
+files are searched (`*.py`, `*.sh`, `*.js`, `*.qml`, and extension-less files
+under `bin/` or `lib/`); docs, tests, `.git`, `node_modules` and the two
+whole-tree sync tools (`pwnsxb.stow-sync`, `gladimdim.config-sync`) are skipped,
+and so are `~/.config/omarchy/hooks/`. The plugin name comes from its
+`manifest.json`, falling back to the directory name.
+
+Every other edited default is `review`, never `upload`: **Omarchy default with
+your edits; check before stowing**. A secret inside the folder is still `never`,
+and a candidate with no counterpart — an owner config such as `~/.config/folio` —
+keeps exactly today's verdict. If `OMARCHY_PATH` is empty, relative or points
+nowhere, the whole comparison is off. The plugin index is built once per scan,
+in memory, only when an edited default needs it.
 
 ### What a candidate row tells you
 

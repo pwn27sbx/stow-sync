@@ -120,6 +120,10 @@ class World:
         self.home.mkdir()
         self.xdg = self.root / "xdg-data"
         self.xdg.mkdir()
+        # A world-local Omarchy tree: the fake HOME's configs must never be
+        # compared with the host's real `/usr/share/omarchy` defaults.
+        self.omarchy = self.root / "omarchy"
+        (self.omarchy / "config").mkdir(parents=True)
         # The panel runs the CLI with no flags: the real default paths apply.
         self.config = self.home / ".config" / "stow-sync" / "config.json"
         self.state = self.home / ".local" / "state" / "stow-sync"
@@ -153,6 +157,7 @@ class World:
             {
                 "HOME": str(self.home),
                 "XDG_DATA_HOME": str(self.xdg),
+                "OMARCHY_PATH": str(self.omarchy),
                 "PATH": str(self.stub) + os.pathsep + env.get("PATH", ""),
             }
         )

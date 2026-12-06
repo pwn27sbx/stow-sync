@@ -57,6 +57,21 @@ All notable changes to Stow Sync. The format follows
 
 ### Changed
 
+- **Omarchy's own defaults are no longer offered as Adopt.** A direct child of
+  `~/.config` is compared, by name and kind, with the same path under Omarchy's
+  config tree (`$OMARCHY_PATH/config`, packaged at
+  `/usr/share/omarchy/config`). When every file matches the default byte for
+  byte and nothing extra is inside, the candidate is **Ignore** — **Same as
+  Omarchy's default; omarchy refresh restores it** — instead of **Adopt**. A
+  default that differs but is named, file and all, by an installed plugin under
+  `~/.config/omarchy/plugins/` is also **Ignore**, with **Written by
+  `<Plugin>`; let the plugin own it** (the live case is Omarchroma rewriting
+  `~/.config/qtengine/config.json`). Any other edited default is **Review**,
+  **Omarchy default with your edits; check before stowing**, never upload.
+  Secrets still win, folders are judged as a whole after the same bounded
+  secret pre-pass, and a config with no counterpart keeps exactly today's
+  verdict and reason. The plugin index is built once per scan, in memory, and
+  only when an edited default needs it.
 - **Config-sync ownership mirror follows Config Sync v1.6.0.** Skip-name
   matching now mirrors Config Sync v1.6.0's `SKIP_NAME_RE` (PR #38), treating
   `.bak`, `.bak.*`, `.bak-*`, `.backup`, `.orig`, `.old`, `.swp`, `.swo`, and
