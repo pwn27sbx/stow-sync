@@ -2646,6 +2646,128 @@ def compute_theme_media_uncovered(
     return found
 
 
+# Two theme trees can carry the same background name: the theme's own
+# `backgrounds/` (staged by Omarchy into the active theme) and the owner's
+# `~/.config/omarchy/backgrounds/<theme>/` copies. Omarchy builds one list from
+# both, so both are cycled and neither one wins; only the active theme's current
+# link says which copy is on screen. Reported read-only, like theme media.
+_THEME_CURRENT_ROOT = os.path.join(".local", "state", "omarchy", "current")
+THEME_COLLISION_USER_NOTE = "Your copy is showing"
+THEME_COLLISION_THEME_NOTE = "The theme's copy is showing"
+THEME_COLLISION_BOTH_NOTE = "Omarchy cycles through both"
+THEME_COLLISION_RENAME_FIX = "Rename or remove one of the two files"
+
+
+def _theme_collision_fix(theme_root: str, name: str) -> str:
+    """How to hide the theme's copy without deleting it (Unit A3)."""
+    if _is_git_checkout(theme_root):
+        return (
+            "Add /* and !/backgrounds/"
+            + name
+            + " to .git/info/sparse-checkout, then run git sparse-checkout reapply"
+        )
+    return THEME_COLLISION_RENAME_FIX
+
+
+def _theme_media_names(directory: str) -> dict[str, str]:
+    """Top-level regular media files in ``directory``, by name.
+
+    Mirrors Omarchy's own ``-maxdepth 1`` list: a symlink or a file that is not
+    theme media is not a background copy, and an unreadable directory gives no
+    names, so it can never produce an entry.
+    """
+    names: dict[str, str] = {}
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
+                if os.path.splitext(entry.name)[1].lower() not in _THEME_MEDIA_SUFFIXES:
+                    continue
+                names[entry.name] = entry.path
+    except OSError:
+        return {}
+    return names
+
+
+def _theme_collision_note(theme: str, name: str, theme_path: str, user_path: str) -> str:
+    """Which copy the active theme shows, or that both are cycled (Unit A2)."""
+    home = os.path.normpath(_home_dir())
+    current = os.path.join(home, _THEME_CURRENT_ROOT)
+    try:
+        with open(os.path.join(current, "theme.name"), encoding="utf-8") as handle:
+            active = handle.read().strip()
+    except OSError:
+        active = ""
+    link = os.path.join(current, "background")
+    if theme != active or not os.path.lexists(link):
+        return THEME_COLLISION_BOTH_NOTE
+    target = os.path.realpath(link)
+    if target == os.path.realpath(user_path):
+        return THEME_COLLISION_USER_NOTE
+    if target in (
+        os.path.realpath(os.path.join(current, "theme", "backgrounds", name)),
+        os.path.realpath(theme_path),
+    ):
+        return THEME_COLLISION_THEME_NOTE
+    return THEME_COLLISION_BOTH_NOTE
+
+
+def compute_theme_name_collisions() -> list[dict[str, str]]:
+    """Theme backgrounds the owner and the theme both carry under one name.
+
+    Walks the two trees top-level only, like Omarchy's own ``find -maxdepth 1``
+    list, and reports a name only when both copies are regular media files with
+    different bytes (same-size files are compared byte for byte). The active
+    theme's current link decides which copy is on screen; any other situation is
+    described as both being cycled, never as one shown file. The scan is bounded
+    and read-only, and an error gives no entry.
+    """
+    home = os.path.normpath(_home_dir())
+    themes_root = os.path.join(home, _THEME_MEDIA_ROOT)
+    backgrounds_root = os.path.join(home, _THEME_BACKGROUNDS_ROOT)
+    try:
+        themes = sorted(os.listdir(themes_root))
+    except OSError:
+        themes = []
+    found: list[dict[str, str]] = []
+    scanned = 0
+    exhausted = False
+    for theme in themes:
+        if exhausted:
+            break
+        theme_root = os.path.join(themes_root, theme)
+        theme_bg = os.path.join(theme_root, "backgrounds")
+        user_bg = os.path.join(backgrounds_root, theme)
+        if not os.path.isdir(theme_bg) or not os.path.isdir(user_bg):
+            continue
+        theme_files = _theme_media_names(theme_bg)
+        user_files = _theme_media_names(user_bg)
+        for name in sorted(set(theme_files) & set(user_files)):
+            if scanned >= _THEME_MEDIA_SCAN_LIMIT:
+                exhausted = True
+                break
+            scanned += 1
+            theme_path = theme_files[name]
+            user_path = user_files[name]
+            try:
+                same_size = os.path.getsize(theme_path) == os.path.getsize(user_path)
+            except OSError:
+                continue
+            if same_size and _same_file_bytes(theme_path, user_path):
+                continue
+            found.append(
+                {
+                    "theme": theme,
+                    "name": name,
+                    "note": _theme_collision_note(theme, name, theme_path, user_path),
+                    "fix": _theme_collision_fix(theme_root, name),
+                }
+            )
+    found.sort(key=lambda entry: (entry["theme"], entry["name"]))
+    return found
+
+
 # --------------------------------------------------------------------------
 # Candidate verdicts (README "New config candidates")
 #
@@ -3938,6 +4060,11 @@ def cmd_status(
     theme_media = compute_theme_media_uncovered(config, config_sync_owned)
     if theme_media:
         result["theme_media"] = theme_media
+    # Read-only too: the same background name in both theme trees. Omarchy
+    # cycles both, so neither copy is silently lost.
+    collisions = compute_theme_name_collisions()
+    if collisions:
+        result["theme_name_collisions"] = collisions
     return result
 
 

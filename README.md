@@ -483,6 +483,29 @@ information: no action, never counted in the status sentence, the badge or a
 notification, and nothing moves for you. The scan is bounded and read-only, and
 any error counts as covered, so a file the scan could not read is never blamed.
 
+## Theme backgrounds with the same name
+
+Omarchy builds **one** background list from
+`~/.config/omarchy/themes/<theme>/backgrounds/` and
+`~/.config/omarchy/backgrounds/<theme>/`. Two files with the same name have
+different full paths, so both are in the list and both are cycled; neither one
+wins. The incident: a `git restore` in a theme clone put the low-res originals
+back, and the upscales stopped showing while the per-theme counts still matched
+(9 = 9).
+
+`status` adds `theme_name_collisions` — only when there is something to report —
+and the panel lists it in a read-only group, **Same name, different picture**,
+after **Theme media covered by nothing**. Each row names the theme and the file,
+says which copy the **active** theme shows (**Your copy is showing**, **The
+theme's copy is showing**, or **Omarchy cycles through both** when the theme is
+not active or the current link points somewhere else), and how to hide one copy:
+when the theme holds its own `.git`, add `/*` and `!/backgrounds/<file>` to
+`.git/info/sparse-checkout` and run `git sparse-checkout reapply`; otherwise
+rename or remove one of the two files. Only the active theme is ever named: an
+inactive theme never claims a shown file. The scan is top-level only, bounded and
+read-only; a symlink, a subfolder or any error gives no entry, and nothing is
+counted in the status sentence, the badge or a notification.
+
 ## New machine
 
 Restore your whole Stow setup on a **fresh Omarchy install** by running these

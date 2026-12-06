@@ -2121,6 +2121,32 @@ function overviewGroups(data) {
     groups.push(uncovered)
   }
 
+  // The same background name in both theme trees: Omarchy cycles both, so the
+  // owner sees which copy is on screen and how to hide the theme's one.
+  var collisions = d.theme_name_collisions || []
+  if (collisions.length > 0) {
+    var collisionItems = []
+    for (var k = 0; k < collisions.length; k++) {
+      var nc = collisions[k] || {}
+      var ncTheme = String(nc.theme || "")
+      var ncName = String(nc.name || "")
+      collisionItems.push({
+        type: "themeCollision",
+        path: "~/.config/omarchy/backgrounds/" + ncTheme + "/" + ncName,
+        theme: ncTheme,
+        name: ncName,
+        note: String(nc.note || ""),
+        fix: String(nc.fix || "")
+      })
+    }
+    collisionItems.sort(function(a, b) {
+      return compareStrings(a.theme + "/" + a.name, b.theme + "/" + b.name)
+    })
+    var sameName = overviewGroup("themeCollisions", "Same name, different picture", "file", collisionItems)
+    sameName.subtitle = "Read-only; both copies stay in Omarchy's rotation"
+    groups.push(sameName)
+  }
+
   var fixing = unhealthyPackages(d)
   if (fixing.length > 0) {
     groups.push(overviewGroup("fixing", "Needs fixing", "package", fixing))

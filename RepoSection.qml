@@ -207,8 +207,13 @@ Column {
               id: itemLine
               width: parent.width
               visible: modelData.type !== "candidate" && modelData.type !== "health"
+              header: modelData.type === "themeCollision" ? String(modelData.note) : ""
               primary: modelData.type === "incoming" ? (String(modelData.hash) + "  " + String(modelData.subject)) : String(modelData.pathLabel || modelData.path)
-              secondary: modelData.type === "incoming" ? Model.repoDisplayName(modelData.repo) : (modelData.type === "crossing" ? String(modelData.note) : String(modelData.package))
+              secondary: modelData.type === "incoming"
+                ? Model.repoDisplayName(modelData.repo)
+                : (modelData.type === "crossing"
+                  ? String(modelData.note)
+                  : (modelData.type === "themeCollision" ? String(modelData.fix) : String(modelData.package)))
               chip: modelData.type === "change" ? String(modelData.chip) : ""
               foreground: root.foreground
             }

@@ -3140,6 +3140,73 @@ test("theme media never change the counted configs or the badge", () => {
   assert.equal(fresh.count, 1)
 })
 
+test("overviewGroups adds the name-collision group beside the theme media", () => {
+  const data = {
+    repos: [],
+    candidates: [verdictCandidate("~/.config/kitty", "ignore")],
+    theme_media: [
+      {
+        path: "~/.config/omarchy/themes/dusk/backgrounds/wall.png",
+        theme: "dusk",
+        note: "No Stow repo or Config Sync carries this media"
+      }
+    ],
+    theme_name_collisions: [
+      {
+        theme: "dusk",
+        name: "wall.png",
+        note: "Your copy is showing",
+        fix: "Add /* and !/backgrounds/wall.png to .git/info/sparse-checkout, then run git sparse-checkout reapply"
+      },
+      {
+        theme: "aurora",
+        name: "a.png",
+        note: "Omarchy cycles through both",
+        fix: "Rename or remove one of the two files"
+      }
+    ]
+  }
+  const groups = Model.overviewGroups(data)
+  same(groups.map((g) => g.key), ["hiddenConfigs", "themeMedia", "themeCollisions"])
+  const collisions = groups[2]
+  assert.equal(collisions.title, "Same name, different picture")
+  assert.equal(collisions.count, 2)
+  assert.equal(collisions.unit, "files")
+  assert.equal(collisions.subtitle, "Read-only; both copies stay in Omarchy's rotation")
+  assert.equal(collisions.actionText, undefined)
+  same(collisions.items.map((i) => i.path), [
+    "~/.config/omarchy/backgrounds/aurora/a.png",
+    "~/.config/omarchy/backgrounds/dusk/wall.png"
+  ])
+  same(collisions.items.map((i) => i.type), ["themeCollision", "themeCollision"])
+  same(collisions.items.map((i) => i.theme), ["aurora", "dusk"])
+  assert.equal(collisions.items[1].note, "Your copy is showing")
+  assert.equal(collisions.items[1].fix, data.theme_name_collisions[0].fix)
+})
+
+test("overviewGroups adds no name-collision group when clean", () => {
+  const data = { repos: [], candidates: [], theme_name_collisions: [] }
+  same(Model.overviewGroups(data).map((g) => g.key), [])
+})
+
+test("name collisions never change the counted configs or the badge", () => {
+  const withCollisions = {
+    repos: [],
+    candidates: [verdictCandidate("~/.config/nuncio", "upload")],
+    summary: { state: "clean", count: 1 },
+    theme_name_collisions: [{ theme: "dusk", name: "wall.png", note: "x", fix: "y" }]
+  }
+  const withoutCollisions = {
+    repos: [],
+    candidates: [verdictCandidate("~/.config/nuncio", "upload")],
+    summary: { state: "clean", count: 1 }
+  }
+  assert.equal(Model.badgeCount(withCollisions), Model.badgeCount(withoutCollisions))
+  assert.equal(Model.badgeCount(withCollisions), 1)
+  const fresh = Model.overviewGroups(withCollisions).find((g) => g.key === "newConfigs")
+  assert.equal(fresh.count, 1)
+})
+
 test("crossings never change the counted configs or the badge", () => {
   const withCrossings = {
     repos: [],

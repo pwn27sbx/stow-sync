@@ -8,6 +8,20 @@ All notable changes to Stow Sync. The format follows
 
 ### Added
 
+- **Theme backgrounds with the same name are reported, read-only.** Omarchy
+  builds one background list from
+  `~/.config/omarchy/themes/<theme>/backgrounds/` and
+  `~/.config/omarchy/backgrounds/<theme>/`, so two files with the same name are
+  both in the list and both are cycled — neither one wins. That was the incident
+  where a `git restore` in a theme clone put the low-res originals back and the
+  upscales stopped showing while the per-theme counts still matched. `status`
+  now adds a `theme_name_collisions` list (only when non-empty) and the panel
+  lists it under **Same name, different picture**, after **Theme media covered
+  by nothing**: the theme, the name, which copy the active theme shows (**Your
+  copy is showing**, **The theme's copy is showing** or **Omarchy cycles through
+  both**) and a `fix` line (sparse-checkout for a theme checkout, rename or
+  remove for any other). Nothing is counted, nothing is fixed, and a symlink, a
+  subfolder or any error gives no entry.
 - **Theme media no tool backs up is reported, read-only.** Config Sync skips
   theme image/video assets by design and Omarchy stages a theme's own
   `backgrounds/` without following symlinks, so a wallpaper living only inside a

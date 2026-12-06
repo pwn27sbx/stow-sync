@@ -2614,6 +2614,166 @@ class StatusIntegrationTests(unittest.TestCase):
         self.assertEqual(ss.compute_theme_media_uncovered(config, {str(media)}), [])
         self.assertEqual(len(ss.compute_theme_media_uncovered(config, set())), 1)
 
+    # --- theme backgrounds with the same name (read-only) ----------------
+
+    def _theme_collision(
+        self,
+        theme: str = "dusk",
+        name: str = "wall.png",
+        theme_bytes: str = "theme\n",
+        user_bytes: str = "user\n",
+    ) -> None:
+        base = self.home / ".config" / "omarchy"
+        write(base / "themes" / theme / "backgrounds" / name, theme_bytes)
+        write(base / "backgrounds" / theme / name, user_bytes)
+
+    def _active_background(self, theme: str, target: Path) -> None:
+        state = self.home / ".local" / "state" / "omarchy" / "current"
+        write(state / "theme.name", theme + "\n")
+        os.symlink(target, state / "background")
+
+    def test_theme_name_collision_same_name_different_bytes_is_one_entry(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        result = self.status()
+        entries = result.get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, result)
+        self.assertEqual(entries[0]["theme"], "dusk")
+        self.assertEqual(entries[0]["name"], "wall.png")
+        self.assertIn("fix", entries[0])
+        # A warning never counts: the summary and the badge stay untouched.
+        self.assertEqual(result["summary"], {"state": "clean", "count": 0})
+
+    def test_theme_name_collision_same_bytes_is_silent(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision(theme_bytes="same\n", user_bytes="same\n")
+        self.assertNotIn("theme_name_collisions", self.status())
+
+    def test_theme_name_collision_one_side_only_is_silent(self) -> None:
+        write_config(self.config, [])
+        write(
+            self.home / ".config" / "omarchy" / "themes" / "dusk" / "backgrounds" / "wall.png",
+            "theme\n",
+        )
+        self.assertNotIn("theme_name_collisions", self.status())
+
+    def test_theme_name_collision_symlink_on_the_user_side_is_silent(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        user = self.home / ".config" / "omarchy" / "backgrounds" / "dusk" / "wall.png"
+        os.remove(user)
+        os.symlink(
+            self.home / ".config" / "omarchy" / "themes" / "dusk" / "backgrounds" / "wall.png",
+            user,
+        )
+        self.assertNotIn("theme_name_collisions", self.status())
+
+    def test_theme_name_collision_symlink_on_the_theme_side_is_silent(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        theme = self.home / ".config" / "omarchy" / "themes" / "dusk" / "backgrounds" / "wall.png"
+        os.remove(theme)
+        os.symlink(
+            self.home / ".config" / "omarchy" / "backgrounds" / "dusk" / "wall.png",
+            theme,
+        )
+        self.assertNotIn("theme_name_collisions", self.status())
+
+    def test_theme_name_collision_in_a_subfolder_is_silent(self) -> None:
+        write_config(self.config, [])
+        base = self.home / ".config" / "omarchy"
+        write(base / "themes" / "dusk" / "backgrounds" / "sub" / "wall.png", "theme\n")
+        write(base / "backgrounds" / "dusk" / "sub" / "wall.png", "user\n")
+        self.assertNotIn("theme_name_collisions", self.status())
+
+    def test_theme_name_collision_active_theme_user_copy_is_named(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        self._active_background(
+            "dusk",
+            self.home / ".config" / "omarchy" / "backgrounds" / "dusk" / "wall.png",
+        )
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, entries)
+        self.assertIn("your copy", entries[0]["note"].lower())
+
+    def test_theme_name_collision_active_theme_theme_copy_is_named(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        state = self.home / ".local" / "state" / "omarchy" / "current"
+        theme_copy = state / "theme" / "backgrounds" / "wall.png"
+        write(theme_copy, "staged\n")
+        self._active_background("dusk", theme_copy)
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, entries)
+        self.assertIn("theme's copy", entries[0]["note"].lower())
+
+    def test_theme_name_collision_inactive_theme_says_both_cycle(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        self._active_background(
+            "other",
+            self.home / ".config" / "omarchy" / "themes" / "dusk" / "backgrounds" / "wall.png",
+        )
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, entries)
+        self.assertIn("cycles through both", entries[0]["note"].lower())
+
+    def test_theme_name_collision_git_theme_gets_the_sparse_checkout_fix(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        (self.home / ".config" / "omarchy" / "themes" / "dusk" / ".git").mkdir()
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, entries)
+        fix = entries[0]["fix"]
+        self.assertIn(".git/info/sparse-checkout", fix)
+        self.assertIn("!/backgrounds/wall.png", fix)
+        self.assertIn("git sparse-checkout reapply", fix)
+
+    def test_theme_name_collision_plain_theme_gets_the_rename_fix(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, entries)
+        self.assertIn("rename", entries[0]["fix"].lower())
+
+    def test_theme_name_collision_note_fits_the_panel(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(len(entries), 1, entries)
+        self.assertLessEqual(len(entries[0]["note"]), ss.MAX_REASON_CHARS)
+
+    def test_theme_name_collisions_are_sorted_by_theme_then_name(self) -> None:
+        write_config(self.config, [])
+        for theme in ("zeta", "alpha"):
+            for name in ("b.png", "a.png"):
+                self._theme_collision(theme=theme, name=name)
+        entries = self.status().get("theme_name_collisions") or []
+        self.assertEqual(
+            [(entry["theme"], entry["name"]) for entry in entries],
+            [
+                ("alpha", "a.png"),
+                ("alpha", "b.png"),
+                ("zeta", "a.png"),
+                ("zeta", "b.png"),
+            ],
+        )
+
+    def test_theme_name_collision_and_theme_media_are_independent(self) -> None:
+        write_config(self.config, [])
+        self._theme_collision()
+        result = self.status()
+        self.assertEqual(len(result.get("theme_name_collisions") or []), 1, result)
+        # Both trees carry nothing but these copies, and the warning is never
+        # deduplicated against theme media: the same file may appear in both.
+        media = result.get("theme_media") or []
+        self.assertEqual(len(media), 2, result)
+        self.assertIn(
+            "~/.config/omarchy/themes/dusk/backgrounds/wall.png",
+            [entry["path"] for entry in media],
+        )
+
 
 # --------------------------------------------------------------------------
 # T6/T8 status command and CLI
