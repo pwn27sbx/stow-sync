@@ -2962,6 +2962,8 @@ DIR_UNREADABLE_REASON = "Could not inspect every file; check it by hand"
 PROJECT_UNIT_REASON = "Runs a script in ~/Projects; check before stowing"
 PROJECT_TRIGGER_REASON = "Triggers a ~/Projects unit; check before stowing"
 _PRIVATE_NOTE = "; check before stowing"
+# Marks the one review reason that outranks an edited Omarchy default.
+PRIVATE_FILE_MARKER = "private file (mode"
 _SECRET_NOTE = "; never stow it"
 _PROJECT_EXEC = re.compile(r"(?m)^ExecStart=.*/Projects/")
 
@@ -3005,7 +3007,9 @@ def _secret_reason(rule: str, path: str) -> str:
 def _private_file_reason(path: str, mode: int) -> str:
     """Reason for a file only its owner can read."""
     name = os.path.basename(os.path.normpath(path))
-    return _named_line(name, "private file (mode " + format(mode, "o") + ")", _PRIVATE_NOTE)
+    return _named_line(
+        name, PRIVATE_FILE_MARKER + " " + format(mode, "o") + ")", _PRIVATE_NOTE
+    )
 
 
 def _launcher_reason(tool: str) -> str:
@@ -3415,6 +3419,9 @@ _OMARCHY_PLUGIN_PIECE_RE = re.compile(
 )
 _OMARCHY_PLUGIN_JOIN_RE = re.compile(r"os\.path\.join\(([^)\n]*)\)")
 _OMARCHY_PLUGIN_QUOTED_RE = re.compile(r"""["']([^"']+)["']""")
+# A line that only tells the owner where a config lives does not write it: a
+# printed path inside these calls is a message, not a target.
+_OMARCHY_PRINT_CALL = re.compile(r"\b(?:echo|printf|say|print|console\.log|notify)\b")
 
 
 def _omarchy_config_root() -> str:
@@ -3558,14 +3565,28 @@ def _plugin_code_files(plugin_dir: str):
                 yield full
 
 
+def _inside_printed_message(text: str, index: int) -> bool:
+    """True when ``index`` sits inside a print-like call on its own line."""
+    start = text.rfind("\n", 0, index) + 1
+    return bool(_OMARCHY_PRINT_CALL.search(text[start:index]))
+
+
 def _plugin_targets(text: str) -> set[str]:
-    """``<name>/<file>`` pairs a plugin's code names for a config file."""
+    """``<name>/<file>`` pairs a plugin's code writes a config to.
+
+    A path a plugin only prints (an ``echo``, ``printf``, ``say``, ``print``,
+    ``console.log`` or ``notify`` message) is not a write: an installer that
+    tells the owner where a config lives does not own that config.
+    """
     keys: set[str] = set()
-    for match in _OMARCHY_PLUGIN_PATH_RE.finditer(text):
-        keys.add(match.group(1) + "/" + match.group(2))
-    for match in _OMARCHY_PLUGIN_PIECE_RE.finditer(text):
-        keys.add(match.group(1) + "/" + match.group(2))
+    for pattern in (_OMARCHY_PLUGIN_PATH_RE, _OMARCHY_PLUGIN_PIECE_RE):
+        for match in pattern.finditer(text):
+            if _inside_printed_message(text, match.start()):
+                continue
+            keys.add(match.group(1) + "/" + match.group(2))
     for match in _OMARCHY_PLUGIN_JOIN_RE.finditer(text):
+        if _inside_printed_message(text, match.start()):
+            continue
         args = _OMARCHY_PLUGIN_QUOTED_RE.findall(match.group(1))
         if len(args) >= 2:
             keys.add(args[-2] + "/" + args[-1])
@@ -3635,29 +3656,49 @@ def _plugin_writer_reason(name: str) -> str:
     return _OMARCHY_PLUGIN_REASON_HEAD + name + _OMARCHY_PLUGIN_REASON_TAIL
 
 
-def _candidate_top_files(path: str) -> list[str]:
-    """Names of the files a candidate holds at its top level (or itself)."""
-    if os.path.isfile(path):
-        return [os.path.basename(path)]
-    try:
-        with os.scandir(path) as entries:
-            return sorted(
-                entry.name for entry in entries if entry.is_file(follow_symlinks=False)
-            )
-    except OSError:
-        return []
+def _omarchy_differing_files(path: str, counterpart: str) -> list[str] | None:
+    """Candidate files that differ from the default or have no counterpart.
+
+    Relative paths, sorted for a stable reason. ``None`` means the walk hit a
+    bound, so the caller keeps today's verdict.
+    """
+    left = _omarchy_tree_files(path)
+    right = _omarchy_tree_files(counterpart)
+    if left is None or right is None:
+        return None
+    differing: list[str] = []
+    for rel, full in left.items():
+        other = right.get(rel)
+        if other is None or not _same_file_bytes(full, other):
+            differing.append(rel)
+    return sorted(differing)
 
 
-def _omarchy_plugin_writer(path: str, index: dict[str, str]) -> str:
-    """Plugin that names a file inside the candidate, else ``""``."""
-    if not index:
+def _omarchy_plugin_writer(
+    path: str,
+    files: list[str],
+    index: dict[str, str],
+) -> str:
+    """Reason when a plugin names every one of ``files``, else ``""``.
+
+    Ownership is all-or-nothing: one changed file no plugin names keeps the
+    candidate a review, so a plugin that mentions a single file can never hide
+    the rest of an owner's config (the live hypr case). Only top-level files
+    match the narrow ``<name>/<file>`` forms.
+    """
+    if not index or not files:
         return ""
     name = os.path.basename(os.path.normpath(path))
-    for file in _candidate_top_files(path):
-        plugin = index.get(name + "/" + file)
-        if plugin:
-            return plugin
-    return ""
+    owner = ""
+    for rel in files:
+        if os.sep in rel or "/" in rel:
+            return ""
+        plugin = index.get(name + "/" + rel)
+        if not plugin:
+            return ""
+        if not owner:
+            owner = plugin
+    return _plugin_writer_reason(owner)
 
 
 def _omarchy_default_verdict(
@@ -3667,9 +3708,10 @@ def _omarchy_default_verdict(
     """Verdict for a candidate that mirrors an Omarchy default, else ``None``.
 
     Order: a secret anywhere is ``never``; a byte-identical default is
-    ``ignore``; a default a plugin names the file of is ``ignore``; any other
-    default is ``review`` (edited, or produced by something else). ``None``
-    means "no counterpart" or "a bound was hit", so today's verdict applies.
+    ``ignore``; a default whose every changed file is named by installed
+    plugins is ``ignore``; any other default is ``review`` (edited, or
+    produced by something else). ``None`` means "no counterpart" or "a bound
+    was hit", so today's verdict applies.
     """
     counterpart = _omarchy_counterpart(path)
     if not counterpart:
@@ -3686,9 +3728,13 @@ def _omarchy_default_verdict(
     if identical:
         return VERDICT_IGNORE, OMARCHY_DEFAULT_REASON
     index = writers if writers is not None else _plugin_writer_index()
-    plugin = _omarchy_plugin_writer(path, index)
-    if plugin:
-        return VERDICT_IGNORE, _plugin_writer_reason(plugin)
+    if os.path.isdir(path):
+        differing = _omarchy_differing_files(path, counterpart)
+        if differing is None:
+            return None
+        reason = _omarchy_plugin_writer(path, differing, index)
+        if reason:
+            return VERDICT_IGNORE, reason
     return VERDICT_REVIEW, OMARCHY_EDITED_REASON
 
 
@@ -3847,14 +3893,16 @@ def _file_verdict(
     when the file is binary or oversized, only the head beyond the read bound is
     unseen; a tool-generated launcher (a tool-env shebang or a shim marker), a
     machine-state name, a byte-identical copy of a packaged system file, or a
-    copy of an Omarchy default (identical, or written by a plugin) is
-    ``ignore``;
+    copy of an Omarchy default (identical, or whose every changed file a plugin
+    owns) is ``ignore``;
     readable text nobody but the owner can read, a unit bound to a project, or an
     edited Omarchy default is ``review``; readable text with no machine-specific
     path is ``upload``; anything binary, oversized or referring to this
-    machine's tool installs is ``review``. A machine-state name still decides
-    when the content is not readable text: a real SQLite file is binary, and its
-    name already says machine state.
+    machine's tool installs is ``review``. A private file's own reason wins over
+    the edited-default review only: an identical default already returned its
+    ``ignore``, so that baseline stays. A machine-state name still decides when
+    the content is not readable text: a real SQLite file is binary, and its name
+    already says machine state.
     """
     text, state = _candidate_text(path, VERDICT_FILE_MAX_BYTES)
     rule = _secret_rule(text)
@@ -3885,11 +3933,13 @@ def _file_verdict(
         copy_reason = _packaged_file_reason(path)
         if copy_reason:
             return VERDICT_IGNORE, copy_reason
-        if omarchy is not None:
-            return omarchy
         private = _owner_only_mode(path)
         if private:
+            # Only an edited default loses here: an identical default already
+            # returned its ignore above, so the baseline state never changes.
             return VERDICT_REVIEW, _private_file_reason(path, private)
+        if omarchy is not None:
+            return omarchy
         unit_reason = _project_unit_reason(path, text)
         if unit_reason:
             return VERDICT_REVIEW, unit_reason
@@ -4038,6 +4088,13 @@ def candidate_verdict(
     if os.path.isdir(path):
         omarchy = _omarchy_default_verdict(path, writers)
         if omarchy is not None:
+            if omarchy[0] != VERDICT_REVIEW:
+                return omarchy
+            # An edited default is a review, never an upload; a private file's
+            # own reason outranks the edited-default line.
+            verdict, reason = _directory_verdict(path)
+            if verdict == VERDICT_REVIEW and PRIVATE_FILE_MARKER in reason:
+                return verdict, reason
             return omarchy
         return _directory_verdict(path)
     return _file_verdict(path, writers)

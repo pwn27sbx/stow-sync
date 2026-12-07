@@ -322,24 +322,30 @@ restores those files, so a user copy that matches the default byte for byte (a
 folder counts only when every file matches and nothing extra is inside) is
 `ignore`: **Same as Omarchy's default; omarchy refresh restores it**.
 
-A default that differs can still be owned by a plugin. When an installed plugin
-under `~/.config/omarchy/plugins/` names a specific file inside the candidate —
-`.config/<name>/<file>`, `XDG_CONFIG_HOME/<name>/<file>`, the piecewise
-`/ "<name>" / "<file>"` form or `os.path.join(…, "<name>", "<file>")` — the
-candidate is `ignore` with **Written by `<Plugin>`; let the plugin own it**; the
-live case is Omarchroma rewriting `~/.config/qtengine/config.json`. Only code
-files are searched (`*.py`, `*.sh`, `*.js`, `*.qml`, and extension-less files
-under `bin/` or `lib/`); docs, tests, `.git`, `node_modules` and the two
-whole-tree sync tools (`pwnsxb.stow-sync`, `gladimdim.config-sync`) are skipped,
-and so are `~/.config/omarchy/hooks/`. The plugin name comes from its
-`manifest.json`, falling back to the directory name.
+A default that differs can still be owned by a plugin, but only when **every**
+file that differs from the default (or has no counterpart) is named by an
+installed plugin under `~/.config/omarchy/plugins/` — `.config/<name>/<file>`,
+`XDG_CONFIG_HOME/<name>/<file>`, the piecewise `/ "<name>" / "<file>"` form or
+`os.path.join(…, "<name>", "<file>")`. Then the candidate is `ignore` with
+**Written by `<Plugin>`; let the plugin own it**; the live case is Omarchroma
+rewriting `~/.config/qtengine/config.json`. Ownership is all-or-nothing: one
+changed file no plugin names keeps the whole candidate a review, which is how
+`~/.config/hypr`, the owner's main config, stays a review even though a plugin's
+installer merely prints where `bindings.lua` lives. A path that only appears in
+an `echo`, `printf`, `say`, `print`, `console.log` or `notify` message is not a
+write. Only code files are searched (`*.py`, `*.sh`, `*.js`, `*.qml`, and
+extension-less files under `bin/` or `lib/`); docs, tests, `.git`,
+`node_modules` and the two whole-tree sync tools (`pwnsxb.stow-sync`,
+`gladimdim.config-sync`) are skipped, and so are `~/.config/omarchy/hooks/`. The
+plugin name comes from its `manifest.json`, falling back to the directory name.
 
 Every other edited default is `review`, never `upload`: **Omarchy default with
 your edits; check before stowing**. A secret inside the folder is still `never`,
-and a candidate with no counterpart — an owner config such as `~/.config/folio` —
-keeps exactly today's verdict. If `OMARCHY_PATH` is empty, relative or points
-nowhere, the whole comparison is off. The plugin index is built once per scan,
-in memory, only when an edited default needs it.
+a file only its owner can read keeps its own private-file reason, and a candidate
+with no counterpart — an owner config such as `~/.config/folio` — keeps exactly
+today's verdict. If `OMARCHY_PATH` is empty, relative or points nowhere, the
+whole comparison is off. The plugin index is built once per scan, in memory,
+only when an edited default needs it.
 
 ### What a candidate row tells you
 

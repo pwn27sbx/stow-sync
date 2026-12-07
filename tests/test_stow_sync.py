@@ -2540,6 +2540,58 @@ class OmarchyDefaultVerdictTests(unittest.TestCase):
         self.assertEqual(verdict, ss.VERDICT_REVIEW)
         self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
 
+    def test_partially_written_default_is_review(self) -> None:
+        # The live hypr shape: one plugin naming one file must not hide the rest.
+        self.default("hypr/hyprland.conf", "a = 1\n")
+        self.default("hypr/bindings.lua", "b = 2\n")
+        self.default("hypr/hyprpaper.conf", "c = 3\n")
+        self.candidate("hypr/hyprland.conf", "a = 9\n")
+        self.candidate("hypr/bindings.lua", "b = 9\n")
+        self.candidate("hypr/hyprpaper.conf", "c = 9\n")
+        self.plugin_file("vendor.snap", "bin/install", '".config/hypr/bindings.lua"\n')
+        verdict, reason = self.verdict("hypr")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertEqual(reason, "Omarchy default with your edits; check before stowing")
+
+    def test_printed_path_is_not_a_writer(self) -> None:
+        self.default("qtengine/config.json", '{"iconTheme": "default"}\n')
+        self.candidate("qtengine/config.json", '{"iconTheme": "omarchroma"}\n')
+        for line in (
+            'echo "~/.config/qtengine/config.json"\n',
+            'printf "%s\\n" "XDG_CONFIG_HOME/qtengine/config.json"\n',
+            'say "~/.config/qtengine/config.json"\n',
+            'print("~/.config/qtengine/config.json")\n',
+            'console.log("~/.config/qtengine/config.json")\n',
+            'notify-send "~/.config/qtengine/config.json"\n',
+        ):
+            with self.subTest(line):
+                self.plugin_file("vendor.echo", "lib/x", line)
+                verdict, reason = self.verdict("qtengine")
+                self.assertEqual(verdict, ss.VERDICT_REVIEW, line)
+                self.assertEqual(
+                    reason, "Omarchy default with your edits; check before stowing"
+                )
+
+    def test_private_file_reason_wins_over_the_edited_default(self) -> None:
+        self.default("fcitx5/profile", "[Profile]\nDefault=keyboard\n")
+        self.candidate("fcitx5/profile", "[Profile]\nDefault=anthy\n")
+        os.chmod(self.home / ".config" / "fcitx5" / "profile", 0o600)
+        verdict, reason = self.verdict("fcitx5")
+        self.assertEqual(verdict, ss.VERDICT_REVIEW)
+        self.assertIn("private file (mode 600)", reason)
+
+    def test_identical_default_stays_ignored_when_owner_only(self) -> None:
+        # The private reason outranks only the *edited* default; an identical
+        # default keeps its ignore, file and folder alike.
+        self.default("tool.conf", "same\n")
+        self.candidate("tool.conf", "same\n")
+        os.chmod(self.home / ".config" / "tool.conf", 0o600)
+        self.assertEqual(self.verdict("tool.conf")[0], ss.VERDICT_IGNORE)
+        self.default("tool/a.conf", "same\n")
+        self.candidate("tool/a.conf", "same\n")
+        os.chmod(self.home / ".config" / "tool" / "a.conf", 0o600)
+        self.assertEqual(self.verdict("tool")[0], ss.VERDICT_IGNORE)
+
     def test_config_without_a_counterpart_keeps_todays_verdict(self) -> None:
         self.candidate("folio/config.toml", "start_hidden = true\n")
         verdict, reason = self.verdict("folio")
